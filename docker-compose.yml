@@ -1,0 +1,20 @@
+# Its own compose project, separate from the backend's. Their workflow scps its
+# compose file to /tmp/pense-production and runs it under the project name
+# `pense-production`; keeping this one under `calibrate-frontend` means neither
+# deploy can recreate or stop the other's container.
+services:
+  web:
+    image: ${IMAGE_NAME}:${IMAGE_TAG}
+    container_name: ${CONTAINER_NAME}
+    restart: unless-stopped
+    # Loopback only: nginx terminates TLS and proxies in. Publishing on
+    # 0.0.0.0 would also serve the app over plain HTTP on 3000.
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      - AUTH_SECRET=${AUTH_SECRET}
+      - AUTH_URL=${AUTH_URL}
+      - AUTH_TRUST_HOST=true
+      - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID}
+      - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET}
+      - MAINTENANCE_MODE=${MAINTENANCE_MODE:-false}
