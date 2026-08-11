@@ -1,0 +1,118 @@
+# Mirrors calibrate-backend's deploy.yml so both halves deploy the same way:
+# build, push to ghcr.io, ship the compose file, pull and recreate over SSH.
+# Upstream ships nothing like this — their path is Vercel.
+name: Deploy to Production
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    environment: Production
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE_TAG: ${{ secrets.IMAGE_TAG }}
+      CONTAINER_NAME: ${{ secrets.CONTAINER_NAME }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ghcr.io refs must be lowercase; the org name is not.
+      - name: Set image name
+        run: echo "IMAGE_NAME=ghcr.io/$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # NEXT_PUBLIC_* are inlined into the bundle at build time, so they are
+      # build args here rather than runtime environment on the VM.
+      - name: Build and push
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
+          build-args: |
+            NEXT_PUBLIC_BACKEND_URL=${{ secrets.NEXT_PUBLIC_BACKEND_URL }}
+            NEXT_PUBLIC_APP_URL=${{ secrets.NEXT_PUBLIC_APP_URL }}
+            NEXT_PUBLIC_DOCS_URL=${{ secrets.NEXT_PUBLIC_DOCS_URL }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Copy docker-compose.yml to VM
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.VM_HOST }}
+          username: ${{ secrets.VM_USER }}
+          key: ${{ secrets.VM_SSH_KEY }}
+          source: "docker-compose.yml"
+          target: "/opt/calibrate-frontend/"
+
+      - name: Deploy
+        uses: appleboy/ssh-action@v1.0.3
+        env:
+          # Minted per run and expired when the job ends, so no personal PAT
+          # is stored on the VM.
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_ACTOR: ${{ github.actor }}
+        with:
+          host: ${{ secrets.VM_HOST }}
+          username: ${{ secrets.VM_USER }}
+          key: ${{ secrets.VM_SSH_KEY }}
+          envs: GHCR_TOKEN,GHCR_ACTOR
+          script: |
+            set -eo pipefail
+
+            export IMAGE_NAME="${{ env.IMAGE_NAME }}"
+            export IMAGE_TAG="${{ env.IMAGE_TAG }}"
+            export CONTAINER_NAME="${{ env.CONTAINER_NAME }}"
+            export AUTH_SECRET="${{ secrets.AUTH_SECRET }}"
+            export AUTH_URL="${{ secrets.AUTH_URL }}"
+            export GOOGLE_CLIENT_ID="${{ secrets.GOOGLE_CLIENT_ID }}"
+            export GOOGLE_CLIENT_SECRET="${{ secrets.GOOGLE_CLIENT_SECRET }}"
+            export MAINTENANCE_MODE="${{ secrets.MAINTENANCE_MODE }}"
+
+            echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_ACTOR" --password-stdin
+
+            cd /opt/calibrate-frontend
+
+            # Pull explicitly and fail on error. `docker compose pull` can exit
+            # 0 after logging an auth failure and then silently reuse a stale
+            # same-tag image, reporting success while the old build serves.
+            docker pull "${IMAGE_NAME}:${IMAGE_TAG}"
+
+            docker compose -p calibrate-frontend up -d --force-recreate
+            docker image prune -f
+            docker logout ghcr.io
+
+      - name: Verify
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.VM_HOST }}
+          username: ${{ secrets.VM_USER }}
+          key: ${{ secrets.VM_SSH_KEY }}
+          script: |
+            sleep 10
+            if docker ps | grep -q "${{ env.CONTAINER_NAME }}"; then
+              echo "Deployed."
+              docker logs --tail 20 "${{ env.CONTAINER_NAME }}"
+            else
+              docker logs "${{ env.CONTAINER_NAME }}" || true
+              exit 1
+            fi
