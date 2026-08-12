@@ -12,6 +12,9 @@ services:
     ports:
       - "127.0.0.1:3000:3000"
     environment:
+      # Node caps request headers at 16k and answers 431 above it, which nginx
+      # never sees. The whole of bctap.org's cookies arrive on one request.
+      - NODE_OPTIONS=--max-http-header-size=65536
       - AUTH_SECRET=${AUTH_SECRET}
       - AUTH_URL=${AUTH_URL}
       - AUTH_TRUST_HOST=true
