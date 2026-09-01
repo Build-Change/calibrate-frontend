@@ -24,6 +24,7 @@ jest.mock("../eval-details", () => ({
           <span data-testid={`inputs-${r.id}`}>
             {r.inputs ? JSON.stringify(r.inputs) : ""}
           </span>
+          <span data-testid={`unanswered-${r.id}`}>{String(r.unanswered)}</span>
           {onToggleLabellingSelection && (
             <button
               aria-label={`toggle-labelling-${r.id}`}
@@ -37,9 +38,21 @@ jest.mock("../eval-details", () => ({
       <div data-testid="selected-id">{selectedId}</div>
     </div>
   ),
-  TestRunSummary: ({ passed, total }: any) => (
+  TestRunSummary: ({
+    passed,
+    total,
+    unanswered,
+    stoppedEarly,
+    stopped,
+    onReviewUnanswered,
+  }: any) => (
     <div data-testid="summary-panel">
       summary {passed}/{total}
+      <span data-testid="summary-gaps">
+        {JSON.stringify({ unanswered, stoppedEarly })}
+      </span>
+      <span data-testid="summary-stopped">{String(stopped === true)}</span>
+      <button onClick={onReviewUnanswered}>review-unanswered</button>
     </div>
   ),
   LLMEvaluationAbout: (props: any) => (
@@ -176,12 +189,10 @@ describe("TestRunnerDialog", () => {
         jsonResponse({
           task_id: "task-slow",
           status: "completed",
-          name: "Slow Run",
           results: [
             {
-              test_uuid: "test-1",
+              test_case_id: "test-1",
               name: "Test One",
-              status: "passed",
               passed: true,
             },
           ],
@@ -190,10 +201,10 @@ describe("TestRunnerDialog", () => {
     });
 
     await waitFor(() =>
-      expect(screen.getByText("Slow Run")).toBeInTheDocument(),
+      expect(screen.getByText("Evaluation run")).toBeInTheDocument(),
     );
     expect(container.querySelector(".animate-spin")).not.toBeInTheDocument();
-    await setupUser().click(screen.getByRole("button", { name: "Outputs" }));
+    await setupUser().click(screen.getByRole("button", { name: "Results" }));
     expect(screen.getByText(/Test One:passed/)).toBeInTheDocument();
   });
 
@@ -207,12 +218,10 @@ describe("TestRunnerDialog", () => {
           jsonResponse({
             task_id: "task-inputs",
             status: "in_progress",
-            name: "Inputs Run",
             results: [
               {
-                test_uuid: "t-1",
+                test_case_id: "t-1",
                 name: "basic",
-                status: "passed",
                 passed: true,
                 inputs: { condition_area: "anc", trimester: 1 },
               },
@@ -250,25 +259,24 @@ describe("TestRunnerDialog", () => {
           jsonResponse({
             task_id: "task-rows",
             status: "in_progress",
-            name: "Rows Run",
             results: [
               // `name` wins.
               {
-                test_uuid: "t-1",
+                test_case_id: "t-1",
                 name: "From name",
                 test_name: "ignored",
                 passed: true,
               },
               // Falls back to test_case.name.
               {
-                test_uuid: "t-2",
+                test_case_id: "t-2",
                 test_case: { name: "From test_case" },
                 passed: false,
               },
               // Falls back to test_name.
-              { test_uuid: "t-3", test_name: "From test_name", passed: false },
+              { test_case_id: "t-3", test_name: "From test_name", passed: false },
               // passed: null → still running, NOT failed.
-              { test_uuid: "t-4", name: "Still Running", passed: null },
+              { test_case_id: "t-4", name: "Still Running", passed: null },
             ],
           }),
         );
@@ -328,9 +336,9 @@ describe("TestRunnerDialog", () => {
     );
 
     await waitFor(() =>
-      expect(screen.getByRole("button", { name: "Outputs" })).toBeInTheDocument(),
+      expect(screen.getByRole("button", { name: "Results" })).toBeInTheDocument(),
     );
-    await user.click(screen.getByRole("button", { name: "Outputs" }));
+    await user.click(screen.getByRole("button", { name: "Results" }));
 
     expect(screen.getByTestId("results-count")).toHaveTextContent("2");
     // Selectable despite having no test_uuid (stable index id is used).
@@ -354,7 +362,7 @@ describe("TestRunnerDialog", () => {
             jsonResponse({
               task_id: "task-tick",
               status: "in_progress",
-              results: [{ test_uuid: "t-1", name: "Test One", passed: null }],
+              results: [{ test_case_id: "t-1", name: "Test One", passed: null }],
             }),
           );
         }
@@ -364,8 +372,8 @@ describe("TestRunnerDialog", () => {
               task_id: "task-tick",
               status: "in_progress",
               results: [
-                { test_uuid: "t-1", name: "Test One", passed: true },
-                { test_uuid: "t-2", name: "Test Two", passed: null },
+                { test_case_id: "t-1", name: "Test One", passed: true },
+                { test_case_id: "t-2", name: "Test Two", passed: null },
               ],
             }),
           );
@@ -375,8 +383,8 @@ describe("TestRunnerDialog", () => {
             task_id: "task-tick",
             status: "done",
             results: [
-              { test_uuid: "t-1", name: "Test One", passed: true },
-              { test_uuid: "t-2", name: "Test Two", passed: false },
+              { test_case_id: "t-1", name: "Test One", passed: true },
+              { test_case_id: "t-2", name: "Test Two", passed: false },
             ],
           }),
         );
@@ -470,7 +478,6 @@ describe("TestRunnerDialog", () => {
           jsonResponse({
             task_id: "task-rerun",
             status: "completed",
-            name: "Past Run",
             test_uuids: ["real-test-1", "real-test-2"],
             results: [
               { name: "Real Test 1", status: "passed", passed: true },
@@ -536,7 +543,6 @@ describe("TestRunnerDialog", () => {
           jsonResponse({
             task_id: "task-idle",
             status: "in_progress",
-            name: "Idle Run",
             test_uuids: ["real-test-1"],
             results: [{ name: "Real Test 1", passed: null }],
           }),
@@ -555,7 +561,7 @@ describe("TestRunnerDialog", () => {
     };
     const { rerender } = render(<TestRunnerDialog {...props} />);
     await flush();
-    expect(screen.getByText("Idle Run")).toBeInTheDocument();
+    expect(screen.getByText("Evaluation run")).toBeInTheDocument();
 
     // Re-render repeatedly with fresh inline callback identities, which is what
     // a parent doing setState on every optimistic row update looks like.
@@ -596,7 +602,6 @@ describe("TestRunnerDialog", () => {
           jsonResponse({
             task_id: "task-rerun-fail",
             status: "completed",
-            name: "Past Run",
             test_uuids: ["real-test-1"],
             results: [{ name: "Real Test 1", status: "passed", passed: true }],
           }),
@@ -633,7 +638,7 @@ describe("TestRunnerDialog", () => {
     await waitFor(() => expect(toast.error).toHaveBeenCalled());
     expect(onNewRun).not.toHaveBeenCalled();
     // The run being viewed is still on screen, not cleared.
-    expect(screen.getByText("Past Run")).toBeInTheDocument();
+    expect(screen.getByText("Evaluation run")).toBeInTheDocument();
   });
 
   it("starts only one run when Rerun is clicked twice quickly", async () => {
@@ -680,7 +685,6 @@ describe("TestRunnerDialog", () => {
           jsonResponse({
             task_id: "task-legacy",
             status: "completed",
-            name: "Legacy Run",
             // No test_uuids field → the run predates the backend snapshot.
             results: [{ name: "Only Test", status: "passed", passed: true }],
           }),
@@ -701,7 +705,7 @@ describe("TestRunnerDialog", () => {
     );
 
     await waitFor(() =>
-      expect(screen.getByText("Legacy Run")).toBeInTheDocument(),
+      expect(screen.getByText("Evaluation run")).toBeInTheDocument(),
     );
     expect(
       screen.queryByRole("button", { name: /Rerun/ }),
@@ -718,13 +722,11 @@ describe("TestRunnerDialog", () => {
           jsonResponse({
             task_id: "task-norerun",
             status: "completed",
-            name: "No Rerun Run",
             test_uuids: ["real-test-1"],
             results: [
               {
-                test_uuid: "real-test-1",
+                test_case_id: "real-test-1",
                 name: "Real Test",
-                status: "passed",
                 passed: true,
               },
             ],
@@ -745,7 +747,7 @@ describe("TestRunnerDialog", () => {
     );
 
     await waitFor(() =>
-      expect(screen.getByText("No Rerun Run")).toBeInTheDocument(),
+      expect(screen.getByText("Evaluation run")).toBeInTheDocument(),
     );
     expect(
       screen.queryByRole("button", { name: /Rerun/ }),
@@ -762,12 +764,10 @@ describe("TestRunnerDialog", () => {
           jsonResponse({
             task_id: "task-summary",
             status: "done",
-            name: "Run One",
             results: [
               {
-                test_uuid: "test-1",
+                test_case_id: "test-1",
                 name: "Test One",
-                status: "passed",
                 passed: true,
               },
             ],
@@ -795,7 +795,7 @@ describe("TestRunnerDialog", () => {
 
     // Tab nav is visible once done; switch back to outputs.
     const user = setupUser();
-    await user.click(screen.getByRole("button", { name: "Outputs" }));
+    await user.click(screen.getByRole("button", { name: "Results" }));
     expect(screen.getByTestId("outputs-panel")).toBeInTheDocument();
 
     // The About tab explains the metrics (always documents pass rate).
@@ -805,7 +805,7 @@ describe("TestRunnerDialog", () => {
     );
   });
 
-  it("shows the overall error state when the whole run errors", async () => {
+  it("shows a failed run's rows and tabs rather than a bare error card", async () => {
     (global.fetch as jest.Mock).mockImplementation((url: string) => {
       if (url.includes("/evaluators?include_defaults=true")) {
         return Promise.resolve(jsonResponse([]));
@@ -815,13 +815,16 @@ describe("TestRunnerDialog", () => {
           jsonResponse({
             task_id: "task-err",
             status: "failed",
-            error: "boom",
+            error: true,
+            unanswered_tests: 1,
+            stopped_early: true,
             results: [
               {
-                test_uuid: "test-1",
-                status: "failed",
+                test_case_id: "test-1",
+                name: "Broken test",
                 passed: false,
-                error: "boom",
+                unanswered: true,
+                reasoning: "Agent returned HTTP 500",
               },
             ],
           }),
@@ -840,11 +843,19 @@ describe("TestRunnerDialog", () => {
       />,
     );
 
+    // Every row carries its own reason, so hiding them behind one error card
+    // told the reader nothing. The summary is also the only place that says
+    // the run stopped before it started every test.
     await waitFor(() =>
-      expect(screen.getByText("Something went wrong")).toBeInTheDocument(),
+      expect(screen.getByTestId("outputs-panel")).toBeInTheDocument(),
     );
-    // A failed run must not jump to the summary tab.
+    expect(screen.queryByText("Something went wrong")).not.toBeInTheDocument();
+    // A failed run still must not jump to the summary tab on its own.
     expect(screen.queryByTestId("summary-panel")).not.toBeInTheDocument();
+    await setupUser().click(screen.getByRole("button", { name: "Summary" }));
+    expect(screen.getByTestId("summary-gaps")).toHaveTextContent(
+      JSON.stringify({ unanswered: 1, stoppedEarly: true }),
+    );
   });
 
   it("shows the overall error state when the run fails before any case ran", async () => {
@@ -893,15 +904,13 @@ describe("TestRunnerDialog", () => {
             error: "boom",
             results: [
               {
-                test_uuid: "test-1",
+                test_case_id: "test-1",
                 name: "Passed One",
-                status: "passed",
                 passed: true,
               },
               {
-                test_uuid: "test-2",
+                test_case_id: "test-2",
                 name: "Errored One",
-                status: "failed",
                 passed: false,
                 error: "boom",
               },
@@ -994,7 +1003,7 @@ describe("TestRunnerDialog", () => {
         taskId="task-noenv"
       />,
     );
-    expect(await screen.findByText("Test run")).toBeInTheDocument();
+    expect(await screen.findByText("Evaluation run")).toBeInTheDocument();
     expect(global.fetch).not.toHaveBeenCalled();
   });
 
@@ -1057,7 +1066,7 @@ describe("TestRunnerDialog", () => {
             status: "in_progress",
             results: [
               {
-                test_uuid: "test-1",
+                test_case_id: "test-1",
                 name: "Test One",
                 status: "running",
                 passed: null,
@@ -1097,19 +1106,16 @@ describe("TestRunnerDialog", () => {
             jsonResponse({
               task_id: "task-label",
               status: "completed",
-              name: "Label Run",
               results: [
                 {
-                  test_uuid: "test-1",
+                  test_case_id: "test-1",
                   name: "Test One",
-                  status: "passed",
                   passed: true,
                   test_case: { evaluation: { type: "response" } },
                 },
                 {
-                  test_uuid: "test-2",
+                  test_case_id: "test-2",
                   name: "Tool Test",
-                  status: "passed",
                   passed: true,
                   test_case: { evaluation: { type: "tool_call" } },
                 },
@@ -1129,8 +1135,10 @@ describe("TestRunnerDialog", () => {
           taskId="task-label"
         />,
       );
+      // Wait for the finished run's tabs, not the heading: the heading is the
+      // same words for every run, so it is on screen before the results land.
       await waitFor(() =>
-        expect(screen.getByText("Label Run")).toBeInTheDocument(),
+        expect(screen.getByRole("button", { name: "Results" })).toBeInTheDocument(),
       );
     }
 
@@ -1146,26 +1154,54 @@ describe("TestRunnerDialog", () => {
       expect(screen.queryByTestId("labelling-dialog")).not.toBeInTheDocument();
     });
 
-    it("shows an error toast when only tool-call tests are selected", async () => {
-      await renderDoneRun();
-      const user = setupUser();
-      await user.click(screen.getByRole("button", { name: "Outputs" }));
-      await user.click(
-        screen.getByRole("button", { name: "toggle-labelling-test-2" }),
+    it("hides the button and the row checkboxes when nothing in the run can be labelled", async () => {
+      (global.fetch as jest.Mock).mockImplementation((url: string) => {
+        if (url.includes("/evaluators?include_defaults=true")) {
+          return Promise.resolve(jsonResponse([]));
+        }
+        if (url.endsWith("/agent-tests/run/task-toolonly")) {
+          return Promise.resolve(
+            jsonResponse({
+              task_id: "task-toolonly",
+              status: "completed",
+              results: [
+                {
+                  test_case_id: "test-2",
+                  name: "Tool Test",
+                  passed: true,
+                  test_case: { evaluation: { type: "tool_call" } },
+                },
+              ],
+            }),
+          );
+        }
+        return Promise.reject(new Error(`Unexpected fetch ${url}`));
+      });
+      render(
+        <TestRunnerDialog
+          isOpen
+          onClose={jest.fn()}
+          agentUuid="agent-1"
+          agentName="My Agent"
+          taskId="task-toolonly"
+        />,
       );
-      await user.click(
-        screen.getByRole("button", { name: "Submit for labelling" }),
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "Results" })).toBeInTheDocument(),
       );
-      expect(toast.error).toHaveBeenCalledWith(
-        "Tool-call tests can't be submitted for labelling",
-      );
-      expect(screen.queryByTestId("labelling-dialog")).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "Submit for labelling" }),
+      ).not.toBeInTheDocument();
+      await setupUser().click(screen.getByRole("button", { name: "Results" }));
+      expect(
+        screen.queryByRole("button", { name: "toggle-labelling-test-2" }),
+      ).not.toBeInTheDocument();
     });
 
     it("opens the labelling dialog when an eligible test is selected, and closes it again", async () => {
       await renderDoneRun();
       const user = setupUser();
-      await user.click(screen.getByRole("button", { name: "Outputs" }));
+      await user.click(screen.getByRole("button", { name: "Results" }));
       await user.click(
         screen.getByRole("button", { name: "toggle-labelling-test-1" }),
       );
@@ -1186,6 +1222,350 @@ describe("TestRunnerDialog", () => {
       const user = setupUser();
       // Should not throw when building CSV rows from the current results.
       await user.click(screen.getByRole("button", { name: "Export" }));
+    });
+  });
+});
+
+describe("tests that produced no answer", () => {
+  const originalBackendUrl = process.env.NEXT_PUBLIC_BACKEND_URL;
+
+  beforeEach(() => {
+    process.env.NEXT_PUBLIC_BACKEND_URL = BACKEND_URL;
+    localStorage.setItem("access_token", "test-token");
+    (global.fetch as any) = jest.fn();
+  });
+
+  afterEach(() => {
+    localStorage.clear();
+    jest.clearAllMocks();
+    process.env.NEXT_PUBLIC_BACKEND_URL = originalBackendUrl;
+  });
+
+  function mockRun(payload: Record<string, unknown>) {
+    (global.fetch as jest.Mock).mockImplementation((url: string) => {
+      if (url.includes("/evaluators?include_defaults=true")) {
+        return Promise.resolve(jsonResponse([]));
+      }
+      if (url.endsWith("/agent-tests/run/task-gaps")) {
+        return Promise.resolve(
+          jsonResponse({ task_id: "task-gaps", status: "done", ...payload }),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected fetch ${url}`));
+    });
+    render(
+      <TestRunnerDialog
+        isOpen
+        onClose={jest.fn()}
+        agentUuid="agent-1"
+        agentName="My Agent"
+        taskId="task-gaps"
+      />,
+    );
+  }
+
+  it("passes the run's own gap counts to the summary", async () => {
+    mockRun({
+      unanswered_tests: 2,
+      stopped_early: true,
+      results: [{ test_case_id: "t-1", name: "Test One", passed: true }],
+    });
+    expect(await screen.findByTestId("summary-gaps")).toHaveTextContent(
+      JSON.stringify({ unanswered: 2, stoppedEarly: true }),
+    );
+  });
+
+  it("keeps a test that produced no answer out of the failed count", async () => {
+    // Both rows come back as `passed: false`; only the flag separates them, so
+    // the pass rate is 1 of 2, not 1 of 3.
+    mockRun({
+      results: [
+        { test_case_id: "t-1", name: "Passed", passed: true },
+        { test_case_id: "t-2", name: "Wrong", passed: false },
+        {
+          test_case_id: "t-3",
+          name: "Never answered",
+          passed: false,
+          unanswered: true,
+          reasoning: "Agent returned HTTP 500",
+        },
+      ],
+    });
+    expect(await screen.findByTestId("summary-panel")).toHaveTextContent(
+      "summary 1/2",
+    );
+  });
+
+  it("opens the results tab from the summary's link", async () => {
+    mockRun({
+      unanswered_tests: 1,
+      results: [
+        {
+          test_case_id: "t-3",
+          name: "Never answered",
+          passed: false,
+          unanswered: true,
+          reasoning: "Agent returned HTTP 500",
+        },
+      ],
+    });
+    // The run lands on Summary when it finishes; the link is what takes the
+    // reader to the tests themselves.
+    await screen.findByTestId("summary-panel");
+    await setupUser().click(screen.getByText("review-unanswered"));
+    expect(screen.getByTestId("outputs-panel")).toBeInTheDocument();
+  });
+
+  it("marks the row as one that produced no answer for the outputs panel", async () => {
+    mockRun({
+      results: [
+        {
+          test_case_id: "t-3",
+          name: "Never answered",
+          passed: false,
+          unanswered: true,
+          reasoning: "Agent returned HTTP 500",
+        },
+      ],
+    });
+    await screen.findByRole("button", { name: "Results" });
+    await setupUser().click(screen.getByRole("button", { name: "Results" }));
+    expect(screen.getByTestId("unanswered-t-3")).toHaveTextContent("true");
+  });
+
+  describe("stopping a run", () => {
+    /** A run still going, then the same run once it has been stopped. */
+    function mockRunThenStop() {
+      let stopped = false;
+      (global.fetch as jest.Mock).mockImplementation(
+        (url: string, init?: any) => {
+          if (url.includes("/evaluators?include_defaults=true")) {
+            return Promise.resolve(jsonResponse([]));
+          }
+          if (url.endsWith("/agent-tests/run/task-stop/abort")) {
+            expect(init?.method).toBe("POST");
+            stopped = true;
+            return Promise.resolve(
+              jsonResponse({
+                task_id: "task-stop",
+                status: "done",
+                aborted: true,
+                total_tests: 2,
+                passed: 1,
+                results: [
+                  { test_case_id: "t-1", name: "Test One", passed: true },
+                ],
+              }),
+            );
+          }
+          if (url.endsWith("/agent-tests/run/task-stop")) {
+            return Promise.resolve(
+              jsonResponse({
+                task_id: "task-stop",
+                status: stopped ? "done" : "in_progress",
+                aborted: stopped || undefined,
+                results: [
+                  { test_case_id: "t-1", name: "Test One", passed: true },
+                  { test_case_id: "t-2", name: "Test Two", passed: null },
+                ],
+              }),
+            );
+          }
+          return Promise.reject(new Error(`Unexpected fetch ${url}`));
+        },
+      );
+    }
+
+    function renderDialog() {
+      return render(
+        <TestRunnerDialog
+          isOpen
+          onClose={jest.fn()}
+          agentUuid="agent-1"
+          agentName="My Agent"
+          taskId="task-stop"
+        />,
+      );
+    }
+
+    it("offers Stop only while the run is still going", async () => {
+      (global.fetch as jest.Mock).mockImplementation((url: string) => {
+        if (url.includes("/evaluators?include_defaults=true")) {
+          return Promise.resolve(jsonResponse([]));
+        }
+        return Promise.resolve(
+          jsonResponse({
+            task_id: "task-stop",
+            status: "done",
+            results: [{ test_case_id: "t-1", name: "Test One", passed: true }],
+          }),
+        );
+      });
+
+      renderDialog();
+
+      await waitFor(() =>
+        expect(screen.getByTestId("summary-panel")).toBeInTheDocument(),
+      );
+      expect(
+        screen.queryByRole("button", { name: "Stop" }),
+      ).not.toBeInTheDocument();
+    });
+
+    it("says it cannot stop the run when the backend address is missing", async () => {
+      mockRunThenStop();
+      const user = setupUser();
+      renderDialog();
+      const stopButton = await screen.findByRole("button", { name: "Stop" });
+
+      delete process.env.NEXT_PUBLIC_BACKEND_URL;
+      await user.click(stopButton);
+
+      expect(toast.error).toHaveBeenCalledWith(
+        "Cannot stop the run: the backend URL is not configured.",
+      );
+      expect(
+        (global.fetch as jest.Mock).mock.calls.some(([url]) =>
+          String(url).includes("/abort"),
+        ),
+      ).toBe(false);
+    });
+
+    it("keeps the window as it was when the run cannot be read back", async () => {
+      (global.fetch as jest.Mock).mockImplementation((url: string) => {
+        if (url.includes("/evaluators?include_defaults=true")) {
+          return Promise.resolve(jsonResponse([]));
+        }
+        if (url.endsWith("/agent-tests/run/task-stop/abort")) {
+          return Promise.resolve(jsonResponse({ task_id: "task-stop" }));
+        }
+        if (url.endsWith("/agent-tests/run/task-stop")) {
+          // The first read lands, the read after the stop does not.
+          return (global.fetch as jest.Mock).mock.calls.filter(([u]) =>
+            String(u).endsWith("/agent-tests/run/task-stop"),
+          ).length > 1
+            ? Promise.resolve(jsonResponse({}, false, 500))
+            : Promise.resolve(
+                jsonResponse({
+                  task_id: "task-stop",
+                  status: "in_progress",
+                  results: [
+                    { test_case_id: "t-1", name: "Test One", passed: true },
+                  ],
+                }),
+              );
+        }
+        return Promise.reject(new Error(`Unexpected fetch ${url}`));
+      });
+
+      const user = setupUser();
+      renderDialog();
+      await user.click(await screen.findByRole("button", { name: "Stop" }));
+
+      // The run it already had is still on screen, and nothing crashed.
+      expect(await screen.findByText(/Test One:passed/)).toBeInTheDocument();
+    });
+
+    it("stops the run and says so in the summary", async () => {
+      mockRunThenStop();
+      const user = setupUser();
+      renderDialog();
+
+      const stopButton = await screen.findByRole("button", { name: "Stop" });
+      await user.click(stopButton);
+
+      await waitFor(() =>
+        expect(
+          (global.fetch as jest.Mock).mock.calls.some(([url]) =>
+            String(url).endsWith("/agent-tests/run/task-stop/abort"),
+          ),
+        ).toBe(true),
+      );
+
+      // The test that never started is named as not run, not left spinning.
+      expect(await screen.findByText(/Test Two:not_run/)).toBeInTheDocument();
+
+      // The run is finished now, so the tabs are there to read it.
+      await user.click(await screen.findByRole("button", { name: "Summary" }));
+      expect(screen.getByTestId("summary-stopped")).toHaveTextContent("true");
+      expect(
+        screen.queryByRole("button", { name: "Stop" }),
+      ).not.toBeInTheDocument();
+    });
+  });
+  describe("naming the run", () => {
+    function mockRun(name: string | null) {
+      (global.fetch as jest.Mock).mockImplementation(
+        (url: string, init?: any) => {
+          if (url.includes("/evaluators?include_defaults=true")) {
+            return Promise.resolve(jsonResponse([]));
+          }
+          if (url.endsWith("/agent-tests/run/task-name/name")) {
+            return Promise.resolve(
+              jsonResponse({
+                task_id: "task-name",
+                name: JSON.parse(init.body).name,
+              }),
+            );
+          }
+          if (url.endsWith("/agent-tests/run/task-name")) {
+            return Promise.resolve(
+              jsonResponse({
+                task_id: "task-name",
+                status: "completed",
+                name,
+                results: [
+                  { test_case_id: "test-1", name: "Test One", passed: true },
+                ],
+              }),
+            );
+          }
+          return Promise.reject(new Error(`Unexpected fetch ${url}`));
+        },
+      );
+    }
+
+    it("shows the run's own name", async () => {
+      mockRun("Run 4");
+      render(
+        <TestRunnerDialog
+          isOpen
+          onClose={jest.fn()}
+          agentUuid="agent-1"
+          agentName="My Agent"
+          taskId="task-name"
+        />,
+      );
+
+      expect(await screen.findByText("Evaluation run 4")).toBeInTheDocument();
+    });
+
+    it("puts a new name on screen and tells the parent about it", async () => {
+      mockRun("Run 4");
+      const onRenamed = jest.fn();
+      const user = setupUser();
+      render(
+        <TestRunnerDialog
+          isOpen
+          onClose={jest.fn()}
+          agentUuid="agent-1"
+          agentName="My Agent"
+          taskId="task-name"
+          onRenamed={onRenamed}
+        />,
+      );
+
+      await user.click(await screen.findByRole("button", { name: "Rename" }));
+      await user.clear(screen.getByLabelText("Name"));
+      await user.type(
+        screen.getByLabelText("Name"),
+        "Regression before v2{Enter}",
+      );
+
+      expect(
+        await screen.findByText("Regression before v2"),
+      ).toBeInTheDocument();
+      expect(onRenamed).toHaveBeenCalledWith("Regression before v2");
     });
   });
 });

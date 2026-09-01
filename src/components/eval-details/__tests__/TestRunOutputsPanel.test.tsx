@@ -6,6 +6,9 @@ import {
 } from "../TestRunOutputsPanel";
 
 jest.mock("../../test-results/shared", () => ({
+  // The real notice, so the copy a user reads is what this test asserts.
+  TestCouldNotRunNotice: jest.requireActual("../../test-results/shared")
+    .TestCouldNotRunNotice,
   StatusIcon: ({ status }: { status: string }) => (
     <span data-testid="status-icon">{status}</span>
   ),
@@ -37,6 +40,9 @@ jest.mock("../../test-results/shared", () => ({
     <div data-testid="eval-criteria-panel" data-passed={String(props.passed)}>
       {props.testName}
     </div>
+  ),
+  ResizeHandle: ({ label }: { label: string }) => (
+    <div data-testid="resize-handle" aria-label={label} />
   ),
   isTypingTarget: jest.fn(() => false),
   scrollRowByPage: jest.fn(),
@@ -71,11 +77,14 @@ const failedResult = makeResult({
   status: "failed",
   reasoning: "did not match",
 });
+// A test that produced no answer. It arrives as `passed: false` like any
+// wrong answer, so only the flag tells them apart.
 const erroredResult = makeResult({
   id: "e1",
   name: "Errored Test One",
   status: "failed",
-  error: "boom",
+  unanswered: true,
+  reasoning: "boom",
 });
 const pendingResult = makeResult({
   id: "pd1",
@@ -113,7 +122,7 @@ describe("TestRunOutputsPanel", () => {
       <TestRunOutputsPanel results={allResults} selectedId={null} onSelect={jest.fn()} />,
     );
     expect(screen.getByText("Failed (1)")).toBeInTheDocument();
-    expect(screen.getByText("Errored (1)")).toBeInTheDocument();
+    expect(screen.getByText("Could not be run (1)")).toBeInTheDocument();
     expect(screen.getByText("Passed (1)")).toBeInTheDocument();
     expect(screen.getByText("Queued (1)")).toBeInTheDocument();
     expect(screen.getByText("Running (1)")).toBeInTheDocument();
@@ -206,7 +215,7 @@ describe("TestRunOutputsPanel", () => {
     expect(screen.getByText("Running test")).toBeInTheDocument();
   });
 
-  it("renders an error card when the result has .error set, regardless of status", () => {
+  it("says the test could not be run and shows the real reason, regardless of status", () => {
     render(
       <TestRunOutputsPanel
         results={allResults}
@@ -214,7 +223,14 @@ describe("TestRunOutputsPanel", () => {
         onSelect={jest.fn()}
       />,
     );
-    expect(screen.getByText("Something went wrong")).toBeInTheDocument();
+    expect(
+      screen.getByText("This test could not be run"),
+    ).toBeInTheDocument();
+    // The reason the backend gave, not a generic apology.
+    expect(screen.getByText("boom")).toBeInTheDocument();
+    expect(
+      screen.queryByText("Something went wrong"),
+    ).not.toBeInTheDocument();
   });
 
   it("renders SharedTestDetailView (mocked) for passed/failed non-errored results", () => {
@@ -226,7 +242,10 @@ describe("TestRunOutputsPanel", () => {
       />,
     );
     const detail = screen.getByTestId("test-detail-view");
-    expect(detail).toHaveTextContent(JSON.stringify({ passed: false, reasoning: "looks good" }));
+    // The verdict comes from the row's own status. It used to come from an
+    // `evaluation` block the API does not send, so a passed test was handed
+    // "passed: false".
+    expect(detail).toHaveTextContent(JSON.stringify({ passed: true, reasoning: "looks good" }));
   });
 
   it("shows EvaluationCriteriaPanel only for passed/failed non-errored selected results", () => {
@@ -379,7 +398,7 @@ describe("TestRunOutputsPanel", () => {
       expect(onToggleLabellingSelection).not.toHaveBeenCalled();
     });
 
-    it("shows 'Tool-call tests will be skipped...' title when isLabellingEligibleRaw returns false for a selectable row", () => {
+    it("gives a tool-call row no checkbox at all, since it could never be submitted", () => {
       mockIsLabellingEligibleRaw.mockReturnValue(false);
       render(
         <TestRunOutputsPanel
@@ -389,12 +408,7 @@ describe("TestRunOutputsPanel", () => {
           onToggleLabellingSelection={jest.fn()}
         />,
       );
-      const rowContainer = screen.getByText("Passed Test One").closest("div")!;
-      const checkboxButton = within(rowContainer).getAllByRole("button")[0];
-      expect(checkboxButton).toHaveAttribute(
-        "title",
-        "Tool-call tests will be skipped when submitting for labelling",
-      );
+      expect(screen.queryAllByTestId("labelling-checkbox")).toHaveLength(0);
     });
   });
 
@@ -552,5 +566,55 @@ describe("TestRunOutputsPanel", () => {
         ),
       ).not.toThrow();
     });
+  });
+});
+
+describe("a run with no tests to list", () => {
+  it("says why the list is empty", () => {
+    render(
+      <TestRunOutputsPanel
+        results={[]}
+        selectedId={null}
+        onSelect={jest.fn()}
+        emptyMessage="This run was stopped before any test ran"
+      />,
+    );
+    expect(
+      screen.getByText("This run was stopped before any test ran"),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("a test the run never got to", () => {
+  const notRun = [
+    { id: "t1", name: "Ran", status: "passed" as const },
+    { id: "t2", name: "Never started", status: "not_run" as const },
+  ];
+
+  it("lists it under Not run, with the same mark a queued test has", () => {
+    render(
+      <TestRunOutputsPanel
+        results={notRun}
+        selectedId={null}
+        onSelect={jest.fn()}
+      />,
+    );
+    expect(screen.getByText("Not run (1)")).toBeInTheDocument();
+    expect(screen.getByText("Never started")).toBeInTheDocument();
+  });
+
+  it("says it was not run when it is opened", () => {
+    render(
+      <TestRunOutputsPanel
+        results={notRun}
+        selectedId="t2"
+        onSelect={jest.fn()}
+      />,
+    );
+    expect(
+      screen.getByText(
+        "This test was not run. The run was stopped before it got here.",
+      ),
+    ).toBeInTheDocument();
   });
 });

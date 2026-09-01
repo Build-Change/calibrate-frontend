@@ -9,6 +9,8 @@ import {
   TestDetailView,
   EmptyStateView,
   EvaluationCriteriaPanel,
+  TestCouldNotRunNotice,
+  ResizeHandle,
   isTypingTarget,
   scrollRowByPage,
   type PagerNav,
@@ -18,6 +20,8 @@ import type { DefaultEvaluatorSummary } from "@/lib/defaultEvaluators";
 import type { BenchmarkEvaluatorSummaryEntry } from "@/lib/benchmarkEvaluatorSummary";
 import type { AggStat, LatencyStat } from "@/lib/llmMetrics";
 import { isLabellingEligibleRaw } from "@/components/human-labelling/AddRunToLabellingTaskDialog";
+import { useResizableWidth } from "@/hooks/useResizableWidth";
+import { isUnanswered } from "@/lib/testTypes";
 
 export type BenchmarkTestResult = {
   name?: string;
@@ -29,17 +33,18 @@ export type BenchmarkTestResult = {
    * merged with this case's per-test overrides. Absent when the agent has no
    * custom fields. */
   inputs?: Record<string, unknown>;
-  /** Set when the test errored out (neither passed nor failed evaluation). */
-  error?: string;
+  /** True when the test produced no answer: the agent timed out or returned
+   * an error, or the judge could not be reached. `reasoning` then holds why,
+   * and `passed: false` on such a row is not a verdict on the agent. */
+  unanswered?: boolean;
   /** Per-evaluator verdicts for response (next-reply) tests. Null for
    * tool-call tests; legacy rows omit the field and fall back to the
    * legacy single-reasoning UI. */
   judge_results?: JudgeResult[] | null;
-  /** Per-case agent latency (ms) / cost (USD) / total tokens. Null while
-   * running, for eval-only runs, and — for cost — the `openai` provider. */
+  /** Per-case agent latency (ms) / cost (USD). Null while running, for
+   * eval-only runs, and — for cost — the `openai` provider. */
   latency_ms?: number | null;
   cost?: number | null;
-  total_tokens?: number | null;
 };
 
 export type BenchmarkModelResult = {
@@ -76,6 +81,9 @@ type BenchmarkOutputsPanelProps = {
   showControls?: boolean;
   /** Show spinner for running tests */
   showRunningSpinner?: boolean;
+  /** True when someone stopped the run before it finished. Tests it never
+   * started are named as not run instead of being left spinning. */
+  runStopped?: boolean;
   height?: string;
   /** Top-level evaluators[] keyed by uuid. Threaded down into the
    * per-evaluator cards as the source of truth for name, description,
@@ -103,9 +111,13 @@ export function benchmarkLabellingKey(model: string, testIndex: number): string 
 // the rendered rows so they always agree.
 function benchmarkTestStatus(
   tr: BenchmarkTestResult,
-): "error" | "running" | "passed" | "failed" {
-  if (tr.error) return "error";
-  if (tr.passed === null) return "running";
+  runStopped = false,
+): "error" | "running" | "passed" | "failed" | "not_run" {
+  if (isUnanswered(tr)) return "error";
+  // On a stopped run a test with no verdict never started: the run is over, so
+  // nothing more is coming for it.
+  if (tr.passed === null || tr.passed === undefined)
+    return runStopped ? "not_run" : "running";
   return tr.passed ? "passed" : "failed";
 }
 
@@ -138,6 +150,7 @@ function collectModelLabellingKeys(
   testNames: string[],
   statusFilter: "all" | "passed" | "failed" | "errored",
   searchQuery: string,
+  runStopped = false,
 ): string[] {
   const query = searchQuery.trim().toLowerCase();
   const resultsCount = modelResult.test_results?.length ?? 0;
@@ -147,7 +160,10 @@ function collectModelLabellingKeys(
   for (let index = 0; index < expectedCount; index++) {
     const testResult = modelResult.test_results?.[index];
     if (!testResult) continue;
-    const status = benchmarkTestStatus(testResult);
+    // A test that would always be skipped on submission is not tickable and
+    // must not be swept up by a select-all either.
+    if (!isLabellingEligibleRaw(testResult)) continue;
+    const status = benchmarkTestStatus(testResult, runStopped);
     const testName = benchmarkTestName(testResult, index, testNames);
     if (!matchesBenchmarkFilters(status, testName, statusFilter, query)) continue;
     keys.push(benchmarkLabellingKey(modelResult.model, index));
@@ -167,6 +183,7 @@ export function BenchmarkOutputsPanel({
   formatModelName = (n) => n,
   showControls = true,
   showRunningSpinner = false,
+  runStopped = false,
   height,
   evaluatorsByUuid,
   enableEvaluatorLinks = true,
@@ -208,14 +225,14 @@ export function BenchmarkOutputsPanel({
     let errored = 0;
     for (const m of modelResults) {
       for (const tr of m.test_results ?? []) {
-        const status = benchmarkTestStatus(tr);
+        const status = benchmarkTestStatus(tr, runStopped);
         if (status === "passed") passed++;
         else if (status === "failed") failed++;
         else if (status === "error") errored++;
       }
     }
     return { passed, failed, errored };
-  }, [modelResults]);
+  }, [modelResults, runStopped]);
   const distinctStatuses =
     (statusCounts.passed > 0 ? 1 : 0) +
     (statusCounts.failed > 0 ? 1 : 0) +
@@ -225,6 +242,7 @@ export function BenchmarkOutputsPanel({
   // Size the model-list column to fit the longest model name so it never
   // truncates. Budget extra room for the chevron, gaps, padding, and the
   // per-model pass/fail counts; clamp so it stays reasonable on both ends.
+  // Also user-resizable from there, same as the evaluators panel.
   const longestModelNameChars = useMemo(
     () =>
       modelResults.reduce(
@@ -233,7 +251,15 @@ export function BenchmarkOutputsPanel({
       ),
     [modelResults, formatModelName],
   );
-  const listColumnWidth = `clamp(18rem, calc(${longestModelNameChars} * 0.5rem + 11rem), 32rem)`;
+  // ponytail: the auto-fit default is only computed once, at mount — it
+  // won't re-fit if a longer model name streams in later. Upgrade to a
+  // "hasn't been manually resized yet" flag if that turns out to matter.
+  const defaultListWidth = Math.min(
+    512,
+    Math.max(288, longestModelNameChars * 8 + 176),
+  );
+  const listPanel = useResizableWidth(defaultListWidth, 288, 512, "grow-right");
+  const verdictPanel = useResizableWidth(512, 320, 720, "grow-left");
 
   // If the active filter's status disappears (live runs change counts) or the
   // pills are hidden entirely, fall back to showing all tests.
@@ -264,14 +290,14 @@ export function BenchmarkOutputsPanel({
     const out: { model: string; testIndex: number }[] = [];
     for (const m of modelResults) {
       (m.test_results ?? []).forEach((tr, index) => {
-        const status = benchmarkTestStatus(tr);
+        const status = benchmarkTestStatus(tr, runStopped);
         const name = benchmarkTestName(tr, index, testNames);
         if (!matchesBenchmarkFilters(status, name, statusFilter, q)) return;
         out.push({ model: m.model, testIndex: index });
       });
     }
     return out;
-  }, [modelResults, statusFilter, searchQuery, testNames]);
+  }, [modelResults, statusFilter, searchQuery, testNames, runStopped]);
   const currentTestIndex = selectedTest
     ? orderedTests.findIndex(
         (t) =>
@@ -379,10 +405,12 @@ export function BenchmarkOutputsPanel({
 
   return (
     <div className="flex h-full overflow-hidden" style={height ? { height } : undefined}>
-      {/* Left Panel - Model list with tests */}
+      {/* Left Panel - Model list with tests. The border between this and
+          the middle panel comes from the resize handle below, not this
+          div, so the hover state covers the whole divider. */}
       <div
-        style={{ "--list-w": listColumnWidth } as React.CSSProperties}
-        className={`w-full md:w-[var(--list-w)] shrink-0 border-r border-border flex flex-col overflow-hidden ${
+        style={{ "--list-w": `${listPanel.width}px` } as React.CSSProperties}
+        className={`w-full md:w-[var(--list-w)] shrink-0 flex flex-col overflow-hidden ${
           selectedTest ? "hidden md:flex" : "flex"
         }`}
       >
@@ -402,7 +430,7 @@ export function BenchmarkOutputsPanel({
               <button
                 type="button"
                 onClick={() => onLabellingBulkToggle!(visibleLabellingKeys)}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer transition-colors border border-border bg-muted/60 text-foreground hover:bg-muted"
+                className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer transition-colors border border-border bg-muted/60 text-foreground hover:bg-muted"
               >
                 <LabellingRowCheckbox checked={allVisibleLabellingSelected} />
                 {allVisibleLabellingSelected ? "Deselect all" : "Select all"}
@@ -484,7 +512,7 @@ export function BenchmarkOutputsPanel({
                       : "bg-amber-100/50 text-amber-700/60 dark:bg-amber-500/10 dark:text-amber-400/60 hover:bg-amber-100 hover:dark:bg-amber-500/20"
                   }`}
                 >
-                  Errored
+                  Not run
                 </button>
               )}
             </div>
@@ -505,6 +533,7 @@ export function BenchmarkOutputsPanel({
                 searchQuery={searchQuery}
                 formatModelName={formatModelName}
                 showRunningSpinner={showRunningSpinner}
+                runStopped={runStopped}
                 selectedRowRef={selectedRowRef}
                 labellingSelection={labellingSelection}
                 onToggleLabellingSelection={onToggleLabellingSelection}
@@ -520,9 +549,11 @@ export function BenchmarkOutputsPanel({
         </div>
       </div>
 
+      <ResizeHandle onMouseDown={listPanel.startDrag} label="Resize model list" />
+
       {/* Middle Panel - Test Details */}
       <div
-        className={`flex-1 ${selectedTest ? "flex" : "hidden md:flex"} flex-col overflow-hidden`}
+        className={`flex-1 min-w-0 ${selectedTest ? "flex" : "hidden md:flex"} flex-col overflow-hidden`}
       >
         {/* Mobile Back Button */}
         {selectedTest && onClearSelection && (
@@ -541,19 +572,13 @@ export function BenchmarkOutputsPanel({
 
         <div className="flex-1 overflow-y-auto">
           {selectedTestResult ? (
-            selectedTestResult.error ? (
-              <div className="p-4 md:p-6">
-                <div className="bg-red-500/10 border border-red-500/30 rounded-lg p-4">
-                  <div className="flex items-center gap-2 mb-2">
-                    <svg className="w-5 h-5 text-red-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                      <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v3.75m9-.75a9 9 0 11-18 0 9 9 0 0118 0zm-9 3.75h.008v.008H12v-.008z" />
-                    </svg>
-                    <span className="font-medium text-red-500">Something went wrong</span>
-                  </div>
-                  <p className="text-sm text-red-400">
-                    This test errored out before it could be evaluated. Please reach out to us if this issue persists.
-                  </p>
-                </div>
+            isUnanswered(selectedTestResult) ? (
+              <TestCouldNotRunNotice reason={selectedTestResult.reasoning} />
+            ) : selectedTestResult.passed === null && runStopped ? (
+              <div className="flex items-center justify-center h-full p-6">
+                <p className="text-muted-foreground text-center">
+                  This test was not run. The run was stopped before it got here.
+                </p>
               </div>
             ) : selectedTestResult.passed === null && showRunningSpinner ? (
               <div className="flex items-center justify-center h-full">
@@ -568,6 +593,7 @@ export function BenchmarkOutputsPanel({
             ) : (
               <TestDetailView
                 history={selectedTestResult.test_case?.history || []}
+                input={selectedTestResult.test_case?.input}
                 output={selectedTestResult.output}
                 passed={selectedTestResult.passed ?? false}
                 reasoning={selectedTestResult.reasoning}
@@ -586,23 +612,34 @@ export function BenchmarkOutputsPanel({
 
       {/* Right Panel - Evaluators / Expected Tool Calls (desktop only).
           On mobile this content is rendered inline by `TestDetailView`. */}
-      {selectedTestResult && !selectedTestResult.error && selectedTestResult.passed !== null && (
-        <div className="hidden md:flex w-[32rem] border-l border-border flex-col overflow-hidden">
-          <div className="flex-1 overflow-y-auto">
-            <EvaluationCriteriaPanel
-              testName={selectedTestName}
-              evaluation={selectedTestResult.test_case?.evaluation}
-              inputs={selectedTestResult.inputs}
-              testCaseEvaluators={selectedTestResult.test_case?.evaluators}
-              passed={selectedTestResult.passed}
-              judgeResults={selectedTestResult.judge_results}
-              reasoning={selectedTestResult.reasoning}
-              evaluatorsByUuid={evaluatorsByUuid}
-              enableEvaluatorLinks={enableEvaluatorLinks}
-              legacyDefaultEvaluator={legacyDefaultEvaluator}
-            />
+      {selectedTestResult && !isUnanswered(selectedTestResult) && selectedTestResult.passed !== null && (
+        <>
+          <ResizeHandle
+            onMouseDown={verdictPanel.startDrag}
+            label="Resize evaluators panel"
+          />
+          <div
+            style={
+              { "--verdict-w": `${verdictPanel.width}px` } as React.CSSProperties
+            }
+            className="hidden md:flex w-[var(--verdict-w)] flex-col overflow-hidden"
+          >
+            <div className="flex-1 overflow-y-auto">
+              <EvaluationCriteriaPanel
+                testName={selectedTestName}
+                evaluation={selectedTestResult.test_case?.evaluation}
+                inputs={selectedTestResult.inputs}
+                testCaseEvaluators={selectedTestResult.test_case?.evaluators}
+                passed={selectedTestResult.passed}
+                judgeResults={selectedTestResult.judge_results}
+                reasoning={selectedTestResult.reasoning}
+                evaluatorsByUuid={evaluatorsByUuid}
+                enableEvaluatorLinks={enableEvaluatorLinks}
+                legacyDefaultEvaluator={legacyDefaultEvaluator}
+              />
+            </div>
           </div>
-        </div>
+        </>
       )}
     </div>
   );
@@ -620,6 +657,7 @@ function ModelSection({
   searchQuery,
   formatModelName,
   showRunningSpinner = false,
+  runStopped = false,
   selectedRowRef,
   labellingSelection,
   onToggleLabellingSelection,
@@ -636,20 +674,40 @@ function ModelSection({
   searchQuery: string;
   formatModelName: (name: string) => string;
   showRunningSpinner?: boolean;
+  runStopped?: boolean;
   selectedRowRef: React.RefObject<HTMLDivElement | null>;
   labellingSelection?: Set<string>;
   onToggleLabellingSelection?: (key: string) => void;
   onLabellingBulkToggle?: (ids: string[]) => void;
   showLabellingCheckboxes?: boolean;
 }) {
-  const isProcessing = modelResult.success === null;
+  // A model the run never got through is not still working once the run has
+  // been stopped: nothing more is coming for it.
+  const isProcessing = modelResult.success === null && !runStopped;
+  const stoppedUnfinished = modelResult.success === null && runStopped;
   const hasResults = modelResult.test_results && modelResult.test_results.length > 0;
+  // Rows land one by one while the model runs, so count the ones that already
+  // have a verdict (or errored) for the live "x of y done" header.
+  const finishedCount = (modelResult.test_results ?? []).filter((t) => {
+    const status = t && benchmarkTestStatus(t, runStopped);
+    return status && status !== "running" && status !== "not_run";
+  }).length;
   const passedCount = modelResult.passed ?? 0;
-  const erroredCount = (modelResult.test_results ?? []).filter((t) => t?.error).length;
-  // Errored tests may be lumped into the API's `failed` count — subtract them
-  // so the header buckets line up with the categorised rows below.
+  const erroredCount = (modelResult.test_results ?? []).filter(
+    (t) => t && isUnanswered(t),
+  ).length;
+  // A test that produced no answer comes back with `passed: false`, so the
+  // API's `failed` count includes it — subtract those so the header buckets
+  // line up with the categorised rows below.
   const failedCount = Math.max((modelResult.failed ?? 0) - erroredCount, 0);
   const totalTests = modelResult.total_tests ?? testNames.length;
+  // How many rows this model will end up with: the same rule the test list
+  // below uses, so the header count never disagrees with the rows shown.
+  const expectedCount = Math.max(
+    totalTests,
+    testNames.length,
+    modelResult.test_results?.length ?? 0,
+  );
   const query = searchQuery.trim().toLowerCase();
   const modelLabellingKeys = collectModelLabellingKeys(
     modelResult,
@@ -685,6 +743,16 @@ function ModelSection({
               </svg>
             )}
           </div>
+          {isProcessing && expectedCount > 0 && (
+            <div className="text-xs text-muted-foreground flex-shrink-0 ml-4">
+              {finishedCount} of {expectedCount} done
+            </div>
+          )}
+          {stoppedUnfinished && (
+            <div className="text-xs text-amber-600 dark:text-amber-500 flex-shrink-0 ml-4">
+              Stopped after {finishedCount} of {expectedCount}
+            </div>
+          )}
           {!isProcessing && modelResult.success !== null && (
             <div className="flex items-center gap-2 text-xs flex-shrink-0 ml-4">
               {(statusFilter === "all" || statusFilter === "passed") && (
@@ -694,7 +762,7 @@ function ModelSection({
                 <span className="text-red-500">{failedCount} failed</span>
               )}
               {(statusFilter === "all" || statusFilter === "errored") && erroredCount > 0 && (
-                <span className="text-amber-500">{erroredCount} errored</span>
+                <span className="text-amber-500">{erroredCount} not run</span>
               )}
             </div>
           )}
@@ -710,7 +778,7 @@ function ModelSection({
                   ? `Deselect all ${formatModelName(modelResult.model)} tests`
                   : `Select all ${formatModelName(modelResult.model)} tests`
               }
-              className="px-3 py-3 shrink-0 cursor-pointer"
+              className="hidden md:block px-3 py-3 shrink-0 cursor-pointer"
             >
               <LabellingRowCheckbox checked={modelAllSelected} />
             </button>
@@ -720,13 +788,14 @@ function ModelSection({
       {isExpanded && (
         <div className="px-4 pt-3 pb-3">
           {(() => {
-            const resultsCount = modelResult.test_results?.length ?? 0;
-            const expectedCount = Math.max(totalTests, testNames.length, resultsCount);
-
             if (expectedCount === 0 && !hasResults) {
               return (
                 <div className="px-3 py-2 text-sm text-muted-foreground">
-                  {isProcessing ? "Processing..." : "No test results"}
+                  {isProcessing
+                    ? "Processing..."
+                    : stoppedUnfinished
+                      ? "The run was stopped before this model was tried."
+                      : "No test results"}
                 </div>
               );
             }
@@ -737,12 +806,17 @@ function ModelSection({
                   const testResult = modelResult.test_results?.[index];
                   const hasResult = !!testResult;
 
-                  // Skip placeholder rows for completed benchmarks — only show running placeholders during in-progress
-                  if (!hasResult && !showRunningSpinner) return null;
+                  // Skip placeholder rows for completed benchmarks — only show
+                  // running placeholders during in-progress, and the tests a
+                  // stopped run never got to.
+                  if (!hasResult && !showRunningSpinner && !runStopped)
+                    return null;
 
                   const status = hasResult
-                    ? benchmarkTestStatus(testResult)
-                    : "running";
+                    ? benchmarkTestStatus(testResult, runStopped)
+                    : runStopped
+                      ? "not_run"
+                      : "running";
                   const testName = benchmarkTestName(testResult, index, testNames);
 
                   if (!matchesBenchmarkFilters(status, testName, statusFilter, query))
@@ -766,28 +840,44 @@ function ModelSection({
                           isSelected ? "bg-muted" : "hover:bg-muted/50"
                         }`}
                       >
-                        {showLabellingCheckboxes && onToggleLabellingSelection && (
-                          <button
-                            type="button"
-                            onClick={() => onToggleLabellingSelection(labellingKey)}
-                            title={
-                              labellingEligible
-                                ? "Select for labelling"
-                                : "Tool-call tests will be skipped when submitting for labelling"
-                            }
-                            className="cursor-pointer shrink-0"
-                          >
-                            <LabellingRowCheckbox
-                              checked={labellingSelection?.has(labellingKey) ?? false}
-                            />
-                          </button>
-                        )}
+                        {showLabellingCheckboxes &&
+                          onToggleLabellingSelection &&
+                          (labellingEligible ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onToggleLabellingSelection(labellingKey)
+                              }
+                              title="Select for labelling"
+                              className="hidden md:block cursor-pointer shrink-0"
+                            >
+                              <LabellingRowCheckbox
+                                checked={
+                                  labellingSelection?.has(labellingKey) ?? false
+                                }
+                              />
+                            </button>
+                          ) : (
+                            // Keeps every row's name starting at the same place
+                            // when only some of the tests are tickable.
+                            <span className="hidden md:block w-5 shrink-0" />
+                          ))}
                         <button
                           type="button"
                           onClick={() => onTestSelect(index)}
                           className="flex-1 flex items-center gap-2 min-w-0 cursor-pointer text-left"
                         >
-                          <StatusIcon status={status as "running" | "passed" | "failed" | "error"} />
+                          <StatusIcon
+                            status={
+                              status === "not_run"
+                                ? "queued"
+                                : (status as
+                                    | "running"
+                                    | "passed"
+                                    | "failed"
+                                    | "error")
+                            }
+                          />
                           <span className="text-sm text-foreground truncate">{testName}</span>
                         </button>
                       </div>
@@ -796,7 +886,7 @@ function ModelSection({
 
                   return (
                     <div key={index} className="flex items-center gap-2 px-3 py-2 rounded-lg">
-                      <StatusIcon status="running" />
+                      <StatusIcon status={runStopped ? "queued" : "running"} />
                       <span className="text-sm text-foreground truncate">{testName}</span>
                     </div>
                   );

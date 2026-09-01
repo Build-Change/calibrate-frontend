@@ -19,7 +19,6 @@ describe("eval-details barrel", () => {
       "hasSTTEmptyPredictions",
       "getFirstSTTEmptyPredictionIndex",
       "findFirstEvaluatorRuns",
-      "evaluatorColumnsFromRuns",
       "evaluatorDescriptionMapFromRuns",
       "BenchmarkOutputsPanel",
       "benchmarkLabellingKey",
@@ -29,6 +28,7 @@ describe("eval-details barrel", () => {
       "SimulationMetricsGrid",
       "LATENCY_KEYS",
       "SimulationResultsTable",
+      "isSimulationLabellable",
       "SimulationTranscriptDialog",
     ];
     for (const name of expected) {

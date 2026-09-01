@@ -2,6 +2,33 @@ import { fireEvent } from "@testing-library/react";
 import { render, screen, setupUser, waitFor } from "@/test-utils";
 import { ManageEvaluatorsDialog } from "../ManageEvaluatorsDialog";
 
+// Making an evaluator is its own journey with its own tests; here only the
+// handing back of the created one matters.
+jest.mock("../../evaluators/CreateEvaluatorFlow", () => ({
+  CreateEvaluatorFlow: ({
+    open,
+    onCreated,
+    useCaseTypes,
+  }: {
+    open: boolean;
+    onCreated: (evaluator: unknown) => void;
+    useCaseTypes?: string[];
+  }) =>
+    open ? (
+      <div data-testid="create-evaluator-flow">
+        <span data-testid="create-evaluator-types">
+          {(useCaseTypes ?? []).join(",")}
+        </span>
+        <button
+          type="button"
+          onClick={() => onCreated({ uuid: "ev-made", name: "Made just now" })}
+        >
+          finish creating
+        </button>
+      </div>
+    ) : null,
+}));
+
 const mockApiClient = jest.fn();
 jest.mock("../../../lib/api", () => ({
   apiClient: (...args: unknown[]) => mockApiClient(...args),
@@ -31,6 +58,7 @@ function renderDialog(
       accessToken="tok"
       taskUuid="task-1"
       currentEvaluatorIds={["ev-1", "ev-2"]}
+      currentOptionalIds={[]}
       onClose={onClose}
       onSaved={onSaved}
       {...props}
@@ -49,6 +77,17 @@ function catalogueCheckbox(name: string): HTMLInputElement {
     .find((el): el is HTMLLabelElement => el !== null);
   if (!label) throw new Error(`No catalogue label found for "${name}"`);
   return label.querySelector("input[type=checkbox]") as HTMLInputElement;
+}
+
+// The "Optional" checkbox lives inside the right-column card, which is the
+// draggable wrapper around the evaluator name.
+function optionalCheckbox(name: string): HTMLInputElement {
+  const card = screen
+    .getAllByText(name)
+    .map((el) => el.closest("div[draggable]"))
+    .find((el): el is HTMLElement => el !== null);
+  if (!card) throw new Error(`No selected card found for "${name}"`);
+  return card.querySelector("input[type=checkbox]") as HTMLInputElement;
 }
 
 async function waitForCatalogueLoaded() {
@@ -73,11 +112,32 @@ describe("ManageEvaluatorsDialog", () => {
     );
   });
 
-  it("renders the task-type pill in the subtitle when taskType is given", async () => {
+  it("shows the same subtitle whatever the task type is", async () => {
     renderDialog({ taskType: "llm" });
-    expect(screen.getByText("LLM reply")).toBeInTheDocument();
-    const subtitle = screen.getByText("LLM reply").closest("div.inline-flex")!;
-    expect(subtitle.textContent).toBe("ChooseLLM replyevaluators to align with humans");
+    expect(
+      screen.getByText("Choose evaluators to align with humans"),
+    ).toBeInTheDocument();
+    // The kind of evaluator is no longer named anywhere in the header.
+    expect(screen.queryByText("Agent reply")).not.toBeInTheDocument();
+  });
+
+  it("makes an evaluator without leaving, and starts it ticked", async () => {
+    const user = setupUser();
+    renderDialog({ taskType: "llm" });
+    await waitForCatalogueLoaded();
+
+    await user.click(screen.getByRole("button", { name: "New evaluator" }));
+    // The task judges one kind of thing, so the flow is told which.
+    expect(screen.getByTestId("create-evaluator-types")).toHaveTextContent(
+      "llm",
+    );
+
+    await user.click(screen.getByRole("button", { name: "finish creating" }));
+
+    expect(screen.queryByTestId("create-evaluator-flow")).not.toBeInTheDocument();
+    // Two were already chosen, and the new one joins them.
+    expect(screen.getByText("3 selected")).toBeInTheDocument();
+    expect(screen.getAllByText("Made just now").length).toBeGreaterThan(0);
   });
 
   it("initializes selection/order from currentEvaluatorIds and shows the count", async () => {
@@ -141,13 +201,14 @@ describe("ManageEvaluatorsDialog", () => {
     mockApiClient.mockResolvedValue({ items: [] });
     const { rerender } = renderDialog({ taskType: "llm" });
     await waitFor(() =>
-      expect(screen.getByText("No LLM reply evaluators yet.")).toBeInTheDocument(),
+      expect(screen.getByText("No Agent reply evaluators yet.")).toBeInTheDocument(),
     );
     rerender(
       <ManageEvaluatorsDialog
         accessToken="tok"
         taskUuid="task-1"
         currentEvaluatorIds={[]}
+        currentOptionalIds={[]}
         onClose={jest.fn()}
         onSaved={jest.fn()}
       />,
@@ -240,7 +301,10 @@ describe("ManageEvaluatorsDialog", () => {
       expect(mockApiClient).toHaveBeenCalledWith(
         "/annotation-tasks/task-1/evaluators",
         "tok",
-        { method: "PUT", body: { evaluator_ids: ["ev-2"] } },
+        {
+          method: "PUT",
+          body: { evaluator_ids: ["ev-2"], optional_evaluator_ids: [] },
+        },
       ),
     );
     expect(mockApiClient).not.toHaveBeenCalledWith(
@@ -269,8 +333,10 @@ describe("ManageEvaluatorsDialog", () => {
 
     expect(screen.queryByText("Order Changed")).not.toBeInTheDocument();
 
-    // Right-column cards: find the draggable rows via their "N." index badge.
-    const cards = screen.getAllByText(/^\d+\.$/).map((el) => el.closest("div[draggable]")!);
+    // Right-column cards: the chosen evaluators are the draggable rows.
+    const cards = Array.from(
+      document.querySelectorAll<HTMLElement>('div[draggable="true"]'),
+    );
     expect(cards.length).toBe(2);
 
     const dataTransfer = { effectAllowed: "", dropEffect: "", setData: jest.fn() };
@@ -290,7 +356,10 @@ describe("ManageEvaluatorsDialog", () => {
       expect(mockApiClient).toHaveBeenCalledWith(
         "/annotation-tasks/task-1/evaluators",
         "tok",
-        { method: "PUT", body: { evaluator_ids: ["ev-2", "ev-1"] } },
+        {
+          method: "PUT",
+          body: { evaluator_ids: ["ev-2", "ev-1"], optional_evaluator_ids: [] },
+        },
       ),
     );
   });
@@ -298,7 +367,9 @@ describe("ManageEvaluatorsDialog", () => {
   it("ignores dragOver before any drag has started, clears the drag-over highlight on dragLeave, and resets on dragEnd", async () => {
     renderDialog({ currentEvaluatorIds: ["ev-1", "ev-2"] });
     await waitForCatalogueLoaded();
-    const cards = screen.getAllByText(/^\d+\.$/).map((el) => el.closest("div[draggable]")!);
+    const cards = Array.from(
+      document.querySelectorAll<HTMLElement>('div[draggable="true"]'),
+    );
     const dataTransfer = { effectAllowed: "", dropEffect: "", setData: jest.fn() };
 
     // dragOver with no active drag source is a no-op (dragSourceIdx === null).
@@ -314,7 +385,9 @@ describe("ManageEvaluatorsDialog", () => {
   it("ignores a drop onto the same source index (no reorder)", async () => {
     renderDialog({ currentEvaluatorIds: ["ev-1", "ev-2"] });
     await waitForCatalogueLoaded();
-    const cards = screen.getAllByText(/^\d+\.$/).map((el) => el.closest("div[draggable]")!);
+    const cards = Array.from(
+      document.querySelectorAll<HTMLElement>('div[draggable="true"]'),
+    );
     const dataTransfer = { effectAllowed: "", dropEffect: "", setData: jest.fn() };
     fireEvent.dragStart(cards[0], { dataTransfer });
     fireEvent.dragOver(cards[0], { dataTransfer });
@@ -404,6 +477,151 @@ describe("ManageEvaluatorsDialog", () => {
     mockApiClient.mockRejectedValue(new Error("Request failed: 500 - not json"));
     renderDialog();
     await waitFor(() => expect(screen.getByText("not json")).toBeInTheDocument());
+  });
+
+  it("marks an evaluator optional, enables Save, and sends it in optional_evaluator_ids", async () => {
+    const user = setupUser();
+    mockApiClient.mockImplementation((url: string) => {
+      if (url === "/evaluators?include_defaults=true") {
+        return Promise.resolve({ items: EVALUATORS });
+      }
+      return Promise.resolve({ message: "ok" });
+    });
+    renderDialog({ currentEvaluatorIds: ["ev-1", "ev-2"] });
+    await waitForCatalogueLoaded();
+
+    expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
+    await user.click(optionalCheckbox("Helpfulness"));
+    expect(screen.getByRole("button", { name: "Save changes" })).toBeEnabled();
+
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() =>
+      expect(mockApiClient).toHaveBeenCalledWith(
+        "/annotation-tasks/task-1/evaluators",
+        "tok",
+        {
+          method: "PUT",
+          body: {
+            evaluator_ids: ["ev-1", "ev-2"],
+            optional_evaluator_ids: ["ev-2"],
+          },
+        },
+      ),
+    );
+  });
+
+  it("shows an evaluator passed in currentOptionalIds as already ticked", async () => {
+    renderDialog({
+      currentEvaluatorIds: ["ev-1", "ev-2"],
+      currentOptionalIds: ["ev-1"],
+    });
+    await waitForCatalogueLoaded();
+    expect(optionalCheckbox("Correctness")).toBeChecked();
+    expect(optionalCheckbox("Helpfulness")).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
+  });
+
+  it("refuses to save when every evaluator would be optional", async () => {
+    const user = setupUser();
+    renderDialog({
+      currentEvaluatorIds: ["ev-1", "ev-2"],
+      currentOptionalIds: ["ev-1"],
+    });
+    await waitForCatalogueLoaded();
+
+    await user.click(optionalCheckbox("Helpfulness"));
+    expect(
+      screen.getByText(
+        "At least one evaluator must stay required, so annotators always have something to answer.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
+
+    // Making one required again clears it.
+    await user.click(optionalCheckbox("Correctness"));
+    expect(
+      screen.queryByText(
+        "At least one evaluator must stay required, so annotators always have something to answer.",
+      ),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save changes" })).toBeEnabled();
+  });
+
+  it("drops an evaluator from optional_evaluator_ids when it is removed", async () => {
+    const user = setupUser();
+    mockApiClient.mockImplementation((url: string) => {
+      if (url === "/evaluators?include_defaults=true") {
+        return Promise.resolve({ items: EVALUATORS });
+      }
+      return Promise.resolve({ message: "ok" });
+    });
+    renderDialog({
+      currentEvaluatorIds: ["ev-1", "ev-2"],
+      currentOptionalIds: ["ev-1"],
+    });
+    await waitForCatalogueLoaded();
+
+    await user.click(screen.getByRole("button", { name: "Remove Correctness" }));
+
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() =>
+      expect(mockApiClient).toHaveBeenCalledWith(
+        "/annotation-tasks/task-1/evaluators",
+        "tok",
+        {
+          method: "PUT",
+          body: { evaluator_ids: ["ev-2"], optional_evaluator_ids: [] },
+        },
+      ),
+    );
+  });
+
+  it("keeps the Optional mark when an evaluator is removed and added back", async () => {
+    const user = setupUser();
+    mockApiClient.mockImplementation((url: string) => {
+      if (url === "/evaluators?include_defaults=true") {
+        return Promise.resolve({ items: EVALUATORS });
+      }
+      return Promise.resolve({ message: "ok" });
+    });
+    renderDialog({
+      currentEvaluatorIds: ["ev-1", "ev-2"],
+      currentOptionalIds: ["ev-1"],
+    });
+    await waitForCatalogueLoaded();
+
+    await user.click(screen.getByRole("button", { name: "Remove Correctness" }));
+    await user.click(catalogueCheckbox("Correctness"));
+
+    expect(optionalCheckbox("Correctness")).toBeChecked();
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() =>
+      expect(mockApiClient).toHaveBeenCalledWith(
+        "/annotation-tasks/task-1/evaluators",
+        "tok",
+        {
+          method: "PUT",
+          // Re-added, so it goes to the end of the order, still optional.
+          body: {
+            evaluator_ids: ["ev-2", "ev-1"],
+            optional_evaluator_ids: ["ev-1"],
+          },
+        },
+      ),
+    );
+  });
+
+  it("enables Save when the only change is taking Optional off", async () => {
+    const user = setupUser();
+    renderDialog({
+      currentEvaluatorIds: ["ev-1", "ev-2"],
+      currentOptionalIds: ["ev-1"],
+    });
+    await waitForCatalogueLoaded();
+
+    await user.click(optionalCheckbox("Correctness"));
+    expect(optionalCheckbox("Correctness")).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "Save changes" })).toBeEnabled();
   });
 
   it("cancels the in-flight evaluators fetch on unmount without state updates", async () => {

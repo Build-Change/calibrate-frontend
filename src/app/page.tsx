@@ -1,10 +1,12 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { LandingHeader } from "@/components/LandingHeader";
 import { LandingFooter } from "@/components/LandingFooter";
 import { IntegrationLogoMarquee } from "@/components/landing/IntegrationLogoMarquee";
 import { AboutMarketingSection } from "@/components/landing/AboutMarketingSection";
+import { CodingAgentsSection } from "@/components/landing/CodingAgentsSection";
+import { WhyCalibrateSection } from "@/components/landing/WhyCalibrateSection";
 import Link from "next/link";
 
 type LandingQuickStartStep = {
@@ -36,6 +38,60 @@ type LandingFeatureSection = {
     comparisonSteps?: LandingQuickStartStep[];
   };
 };
+
+/** Customer stories shown in the "Trusted by mission-driven teams" section. Logos live in /public/use-cases. */
+const USE_CASES: {
+  name: string;
+  logo: string;
+  whatTheyDo: string;
+  /** A point is plain text, or text that links out to supporting material. */
+  useCase: (string | { text: string; href: string })[];
+  quote?: string;
+  quoteHref?: string;
+}[] = [
+  {
+    name: "Kabakoo",
+    logo: "/use-cases/kabakoo.png",
+    whatTheyDo:
+      "AI-powered WhatsApp mentoring enabling West African youth to develop the mindset and the skills to create productive livelihoods",
+    useCase: [
+      "Evaluating the quality and reliability of the Mentor AI responses",
+      "Empowering non-engineers and domain experts to build and run evals",
+      "Validating changes before deploying them at scale",
+    ],
+    quote:
+      "Thanks to a tool like Calibrate, Content and Learning colleagues can write test cases. AI evaluation is not a private language reserved for engineers.",
+    quoteHref:
+      "https://kabakoo.substack.com/p/the-ai-worked-did-it-work-for-the",
+  },
+  {
+    name: "Noora Health",
+    logo: "/use-cases/noora-health.jpeg",
+    whatTheyDo: "AI copilot for nurses to respond to caregiver questions",
+    useCase: [
+      "Align LLM judges with experts for continuously monitoring AI response quality",
+      "Creating structured tests to evaluate all AI modules and preventing regressions when deploying changes",
+      "Evaluating TTS model outputs across different languages",
+      {
+        text: "Running human labelling workshops with experts to gather evidence on user agency",
+        href: "https://agency-fund.github.io/taf-nairobi-agency-measurement-slides/",
+      },
+    ],
+    quote:
+      "Calibrate was intuitive to use by an old professor who has trouble navigating Zoom.",
+  },
+  {
+    name: "ARMMAN",
+    logo: "/use-cases/armman.png",
+    whatTheyDo:
+      "Voice agents to help mothers fill forms for maternal health programs",
+    useCase: [
+      "Evaluating the data extraction and response generation quality of LLMs",
+      "Finding the best LLM and speech-to-text models with the best cost, quality and latency tradeoff",
+      "Aligning LLM judges to humans to enable continuous monitoring of the agent's performance",
+    ],
+  },
+];
 
 function LandingFeatureImageColumn(props: {
   section: LandingFeatureSection;
@@ -78,6 +134,30 @@ function QuickStartStepIndicator(props: { index: number; total: number }) {
   );
 }
 
+/** Light copy that starts a new sentence sits on its own line; lowercase continuations stay inline. */
+function QuickStartStepHeadline(props: {
+  headingBold: string;
+  headingLight: string;
+  className: string;
+}) {
+  const stacked = /^\p{Lu}/u.test(props.headingLight.trimStart());
+  return (
+    <h3 className={props.className}>
+      <span className="font-semibold text-gray-900">{props.headingBold}</span>
+      {stacked ? null : " "}
+      <span
+        className={
+          stacked
+            ? "block font-light text-gray-500"
+            : "font-light text-gray-500"
+        }
+      >
+        {props.headingLight}
+      </span>
+    </h3>
+  );
+}
+
 function LandingQuickStartDesktopStepStack(props: {
   steps: LandingQuickStartStep[];
   secIdx: number;
@@ -98,14 +178,11 @@ function LandingQuickStartDesktopStepStack(props: {
         >
           <div className="text-left">
             <QuickStartStepIndicator index={idx} total={stepTotal} />
-            <h3 className={stepHeadlineClass}>
-              <span className="font-semibold text-gray-900">
-                {step.headingBold}
-              </span>{" "}
-              <span className="font-light text-gray-500">
-                {step.headingLight}
-              </span>
-            </h3>
+            <QuickStartStepHeadline
+              headingBold={step.headingBold}
+              headingLight={step.headingLight}
+              className={stepHeadlineClass}
+            />
           </div>
           <div className="rounded-xl overflow-hidden shadow-xl">
             <img
@@ -138,14 +215,11 @@ function LandingQuickStartMobileStepStack(props: {
         <div key={step.key} className="flex flex-col gap-9">
           <div className="text-left w-full min-w-0">
             <QuickStartStepIndicator index={idx} total={stepTotal} />
-            <h3 className={stepHeadlineClass}>
-              <span className="font-semibold text-gray-900">
-                {step.headingBold}
-              </span>{" "}
-              <span className="font-light text-gray-500">
-                {step.headingLight}
-              </span>
-            </h3>
+            <QuickStartStepHeadline
+              headingBold={step.headingBold}
+              headingLight={step.headingLight}
+              className={stepHeadlineClass}
+            />
           </div>
           <div className="rounded-xl overflow-hidden shadow-xl">
             <img
@@ -173,53 +247,73 @@ const tabs: LandingTab[] = [
     id: "llm",
     label: "Text agents",
     navDescription:
-      "Create tests, define custom evaluators, and find the best LLM for your agent",
+      "Capture error cases, define the success criteria and find the best model for your agent",
     sections: [
       {
         headingBold: "Evaluate the quality",
         headingLight: "of your AI responses",
         description:
-          "Define edge cases and evaluate the agent's response against custom criteria",
+          "Create structured tests that mimic how users talk to your agent and define the success criteria",
         quickStart: {
           steps: [
             {
               key: "llm-input",
               headingBold: "Add the conversation history",
-              headingLight: "as input to the agent",
+              headingLight: "that the agent receives as input for each test",
               image: "/llm-input.png",
             },
             {
               key: "llm-evaluator",
-              headingBold:
-                "Define custom criteria to evaluate the agent's response",
-              headingLight: "given the conversation history",
+              headingBold: "Define the success criteria",
+              headingLight:
+                "to evaluate the agent's response given the conversation history",
               image: "/llm-evaluator.png",
             },
             {
               key: "llm-output",
-              headingBold: "Run the test and see whether",
-              headingLight: "the agent response passed the evaluation criteria",
+              headingBold: "Run the test",
+              headingLight:
+                "A powerful LLM evaluates whether the agent's response matches your success criteria",
               image: "/llm-output.png",
+            },
+            {
+              key: "tool-calls",
+              headingBold: "Evaluate the tools your agent called",
+              headingLight: "or any data it extracted",
+              image: "/llm-tool-call.png",
+            },
+            {
+              key: "all-tests",
+              headingBold: "Grow the tests",
+              headingLight:
+                "to keep a history of every failure mode for your agent",
+              image: "/llm-all.png",
             },
           ],
           closingHeadline: {
             headingBold: "Find the best LLM",
             headingLight: "for your agent",
             subheading:
-              "Compare different models on your tests to find the best one for your agent",
+              "Compare different models to find the best fit across quality, latency and cost",
           },
           comparisonSteps: [
             {
               key: "llm-multi-input",
-              headingBold: "Pick the models to compare",
-              headingLight: "and run benchmarking on all tests",
+              headingBold: "Select the models",
+              headingLight: "you want to compare",
               image: "/llm-multi-input.png",
             },
             {
               key: "llm-multi-output",
-              headingBold: "Get a leaderboard",
-              headingLight: "across models and evaluators to pick the best LLM",
+              headingBold: "Get the leaderboard",
+              headingLight: "across the models",
               image: "/llm-multi-output.png",
+            },
+            {
+              key: "llm-tradeoff",
+              headingBold: "Find the best tradeoff",
+              headingLight: "by balancing latency, cost and quality",
+              image: "/llm-tradeoff.gif",
             },
           ],
         },
@@ -234,108 +328,16 @@ const tabs: LandingTab[] = [
     ],
   },
   {
-    id: "voice",
-    label: "Voice agents",
-    navDescription:
-      "Benchmark speech\u2011to\u2011text and text\u2011to\u2011speech models using metrics suited for agents",
-    sections: [
-      {
-        headingBold: "Find the best speech\u2011to\u2011text model",
-        headingLight: "for your users",
-        description:
-          "Calibrate uses evaluators that compare the meaning of the predicted transcriptions with the references beyond simple rule-based metrics to rank different models",
-        images: [
-          "/stt-leaderboard.png",
-          "/stt-leaderboard.png",
-          "/stt-leaderboard.png",
-          "/stt-output.png",
-        ],
-        quickStart: {
-          steps: [
-            {
-              key: "stt-upload",
-              headingBold: "Upload your audios",
-              headingLight: "with reference texts",
-              image: "/stt-dataset.png",
-            },
-            {
-              key: "stt-config",
-              headingBold: "Select the language, models to compare",
-              headingLight:
-                "and the evaluators for measuring transcription accuracy",
-              image: "/stt-config.png",
-            },
-            {
-              key: "stt-leaderboard",
-              headingBold: "See the leaderboard",
-              headingLight: "across models for each metric",
-              image: "/stt-leaderboard.png",
-            },
-            {
-              key: "stt-rows",
-              headingBold: "For each model",
-              headingLight:
-                "view row-by-row outputs along with evaluator scores and reasoning",
-              image: "/stt-row-by-row.png",
-            },
-          ],
-        },
-      },
-      {
-        headingBold: "Select the perfect voice",
-        headingLight: "for your agent",
-        description:
-          "Calibrate uses AI models which lets you evaluate the generated audios against the reference texts on pronunciation, clarity, naturalness and more",
-        images: [
-          "/tts-dataset.png",
-          "/tts-config.png",
-          "/tts-leaderboard.png",
-          "/tts-row-by-row.png",
-        ],
-        quickStart: {
-          steps: [
-            {
-              key: "tts-texts",
-              headingBold: "Add the reference texts",
-              headingLight: "to be spoken",
-              image: "/tts-dataset.png",
-            },
-            {
-              key: "tts-config",
-              headingBold: "Select the language, models to compare",
-              headingLight:
-                "and the evaluators to measure the quality of the generated audios",
-              image: "/tts-config.png",
-            },
-            {
-              key: "tts-leaderboard",
-              headingBold: "See the leaderboard",
-              headingLight: "across models for each metric",
-              image: "/tts-leaderboard.png",
-            },
-            {
-              key: "tts-rows",
-              headingBold: "For each model",
-              headingLight:
-                "view the generated audios for each row along with evaluator scores and reasoning",
-              image: "/tts-row-by-row.png",
-            },
-          ],
-        },
-      },
-    ],
-  },
-  {
     id: "human-alignment",
     label: "Human alignment",
     navDescription:
-      "Collect human labels and iteratively align your LLM judges to automate monitoring reliably",
+      "Align LLM judges with your human experts to ensure automated evaluations are reliable",
     sections: [
       {
-        headingBold: "Align your LLM judges",
-        headingLight: "with human judgment",
+        headingBold: "Align LLM judges",
+        headingLight: "with trusted experts",
         description:
-          "LLM evaluators are prone to mistakes as well. The only way to trust them is to compare them with human judgment. Collect human labels, measure alignment with LLM judges and iteratively improve them.",
+          "Calibrate uses LLMs to judge the outputs of your agents automatically. But they can make mistakes too. To trust them, you need to ensure the LLM judges are aligned with your human experts.",
         images: [
           "/human-alignment-1.png",
           "/human-alignment-2.png",
@@ -348,45 +350,41 @@ const tabs: LandingTab[] = [
           steps: [
             {
               key: "human-task",
-              headingBold: "Create a human alignment task",
-              headingLight:
-                "and attach the evaluators you want to align. Each evaluator becomes an annotation column for every item",
+              headingBold: "Create a labelling task",
+              headingLight: "and select the LLM judges you want to align",
               image: "/human-alignment-1.png",
             },
             {
               key: "human-items",
-              headingBold: "Add the items to the task",
-              headingLight: "that humans will review and label",
+              headingBold: "Add the samples",
+              headingLight: "that humans will review",
               image: "/human-alignment-2.png",
             },
             {
               key: "human-jobs",
-              headingBold:
-                "Create labelling jobs by assigning items to annotators",
+              headingBold: "Create labelling jobs",
               headingLight:
-                "and send unique links so that labels from one annotator never influence another's",
+                "and send each reviewer the unique link assigned to them",
               image: "/human-alignment-3.png",
             },
             {
               key: "human-blind-link",
-              headingBold:
-                "Each annotator labels each item across all evaluators",
+              headingBold: "Reviewers label samples independently",
               headingLight:
-                "you want to align. Measure consistency in their labels by sending a few common items to all annotators",
+                "one at a time. Measure consistency in their labels by sending a few common samples to all reviewers.",
               image: "/human-alignment-4.png",
             },
             {
               key: "human-evaluator-runs",
-              headingBold: "Run your evaluators on the same items",
-              headingLight:
-                "and review disagreements between LLM judges and human labels",
+              headingBold: "Run LLM judges on the same samples",
+              headingLight: "and review disagreements with human labels",
               image: "/human-alignment-5.png",
             },
             {
               key: "human-unified",
-              headingBold: "Iteratively improve LLM judge alignment",
+              headingBold: "Refine the LLM judge",
               headingLight:
-                "by experimenting with different evaluator settings. Once aligned, the evaluator can be reliably used to automate monitoring.",
+                "by improving the prompt or using a better model until it agrees with your experts",
               image: "/human-alignment-6.png",
             },
           ],
@@ -395,16 +393,107 @@ const tabs: LandingTab[] = [
     ],
   },
   {
+    id: "voice",
+    label: "Voice agents",
+    navDescription:
+      "Benchmark speech\u2011to\u2011text and text\u2011to\u2011speech models using metrics suited for agents",
+    sections: [
+      {
+        headingBold: "Find the best speech\u2011to\u2011text model",
+        headingLight: "for your dataset",
+        description:
+          "Calibrate uses LLM judges to compare the meaning of the predicted transcriptions with the references, going beyond simple rule-based metrics to rank models reliably",
+        images: [
+          "/stt-leaderboard.png",
+          "/stt-leaderboard.png",
+          "/stt-leaderboard.png",
+          "/stt-output.png",
+        ],
+        quickStart: {
+          steps: [
+            {
+              key: "stt-upload",
+              headingBold: "Upload your audios",
+              headingLight: "with reference transcripts",
+              image: "/stt-dataset.png",
+            },
+            {
+              key: "stt-config",
+              headingBold: "Select the models",
+              headingLight: "to compare for the language of your dataset",
+              image: "/stt-config.png",
+            },
+            {
+              key: "stt-leaderboard",
+              headingBold: "Get the leaderboard",
+              headingLight: "across models on cost, quality and latency",
+              image: "/stt-leaderboard.png",
+            },
+            {
+              key: "stt-rows",
+              headingBold: "Compare predicted transcripts",
+              headingLight:
+                "with the input audio or reference transcript for each model",
+              image: "/stt-row-by-row.png",
+            },
+          ],
+        },
+      },
+      {
+        headingBold: "Select the best text-to-speech model",
+        headingLight: "for your agent",
+        description:
+          "Calibrate uses AI models to automatically evaluate the generated audios on pronunciation, clarity, naturalness and more",
+        images: [
+          "/tts-dataset.png",
+          "/tts-config.png",
+          "/tts-leaderboard.png",
+          "/tts-row-by-row.png",
+        ],
+        quickStart: {
+          steps: [
+            {
+              key: "tts-texts",
+              headingBold: "Upload the reference texts",
+              headingLight: "to be spoken by each model",
+              image: "/tts-dataset.png",
+            },
+            {
+              key: "tts-config",
+              headingBold: "Select the models",
+              headingLight:
+                "to compare for the language of your dataset and the evaluation criteria",
+              image: "/tts-config.png",
+            },
+            {
+              key: "tts-leaderboard",
+              headingBold: "Get the leaderboard",
+              headingLight: "across models for every criterion",
+              image: "/tts-leaderboard.png",
+            },
+            {
+              key: "tts-rows",
+              headingBold: "Listen to the generated audios",
+              headingLight: "for each model",
+              image: "/tts-row-by-row.png",
+            },
+          ],
+        },
+      },
+    ],
+  },
+
+  {
     id: "simulations",
     label: "Simulations",
     navDescription:
-      "Use personas and scenarios to simulate conversations before deploying to real users",
+      "Create simulated users that talk to your agent as real users would, to evaluate it end-to-end",
     sections: [
       {
         headingBold: "Simulate conversations",
         headingLight: "with your agent",
         description:
-          "Catch bugs and regressions in your agent before deploying it to real users",
+          "Evaluating individual components is important but it does not capture how your agent performs end-to-end as it talks to a real user",
         images: [
           "/sim-persona.png",
           "/sim-scenario.png",
@@ -415,33 +504,89 @@ const tabs: LandingTab[] = [
           steps: [
             {
               key: "sim-personas",
-              headingBold: "Create user personas",
-              headingLight: "to define who your users are",
+              headingBold: "Create realistic user personas",
+              headingLight: "that mimic your users",
               image: "/sim-persona.png",
             },
             {
               key: "sim-purpose",
-              headingBold: "Create scenarios",
-              headingLight:
-                "to depict the purpose of the user's interaction with the agent",
+              headingBold: "Define the purpose",
+              headingLight: "for which users talk to your agent",
               image: "/sim-scenario.png",
             },
             {
               key: "sim-run",
               headingBold: "Run a simulation",
               headingLight:
-                "with personas and scenarios using custom evaluators and get performance metrics across all runs",
-              image: "/sim-overall.png",
+                "where simulated users adopt the personas and talk to your agent for the defined purposes",
+              image: "/sim-specific.png",
             },
             {
               key: "sim-inspect",
-              headingBold: "Inspect each simulation run",
+              headingBold: "Measure agent performance",
               headingLight:
-                "with full transcript and generated audios for the agent and the simulated user",
-              image: "/sim-specific.png",
+                "using aligned LLM judges that evaluate the agent's quality in each conversation",
+              image: "/sim-overall.png",
             },
           ],
         },
+      },
+    ],
+  },
+  {
+    id: "monitoring",
+    label: "Continuous improvement",
+    navDescription:
+      "Track agent quality after deployment, update tests and continue gathering human feedback",
+    sections: [
+      {
+        headingBold: "Keep evaluating quality",
+        headingLight: "after your agent goes live",
+        description:
+          "Calibrate can automatically capture your agent conversations, identify where it is failing and convert them to tests to help you continuously improve your agent",
+        quickStart: {
+          steps: [
+            {
+              key: "monitoring-key",
+              headingBold: "Create an API key",
+              headingLight: "to verify your identity",
+              image: "/monitoring-1.png",
+            },
+            {
+              key: "monitoring-snippet",
+              headingBold: "Add the code snippet",
+              headingLight:
+                "to your agent so agent conversations are sent to Calibrate",
+              image: "/monitoring-2.png",
+            },
+            {
+              key: "monitoring-conversations",
+              headingBold: "View all conversations",
+              headingLight: "and monitor your live agent performance",
+              image: "/monitoring-3.png",
+            },
+            {
+              key: "monitoring-tests",
+              headingBold: "Create tests",
+              headingLight: "for cases where the agent made a mistake",
+              image: "/monitoring-4.png",
+            },
+            {
+              key: "monitoring-labels",
+              headingBold: "Collect human labels",
+              headingLight:
+                "to ensure your automated LLM judges remain aligned",
+              image: "/monitoring-5.png",
+            },
+          ],
+        },
+        images: [
+          "/monitoring-1.png",
+          "/monitoring-2.png",
+          "/monitoring-3.png",
+          "/monitoring-4.png",
+          "/monitoring-5.png",
+        ],
       },
     ],
   },
@@ -453,13 +598,86 @@ import {
   WHATSAPP_INVITE_URL,
 } from "@/constants/links";
 
+/** The demo, shown in the hero and in the dialog the last button opens. The
+ * same recording opens the /learn page. */
+const DEMO_VIDEO_TITLE = "Calibrate demo";
+const DEMO_VIDEO_EMBED_URL = "https://www.youtube.com/embed/F1oR8QlCnmI";
+
+function tabIdFromHash(hash: string): string | null {
+  let id: string;
+  try {
+    id = decodeURIComponent(hash.slice(1));
+  } catch {
+    return null;
+  }
+  return tabs.some((tab) => tab.id === id) ? id : null;
+}
+
 export default function HomePage() {
   const [activeFeatureSectionId, setActiveFeatureSectionId] =
     useState<string>("llm");
+  const [isDemoOpen, setIsDemoOpen] = useState(false);
+  // While a click-driven smooth scroll is in flight, holds the clicked tab id so
+  // the scroll listener keeps it active instead of flipping to sections it passes.
+  const pendingScrollTargetRef = useRef<string | null>(null);
+  // Safety net: always drop the lock a bit after the click, in case the target
+  // section is never reached (e.g. clicking the already-active tab does not scroll).
+  const pendingScrollTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
 
   // Set page title
   useEffect(() => {
     document.title = "Calibrate | AI evaluation platform for NGOs";
+  }, []);
+
+  // Escape closes the demo, as it does in every other dialog in the app.
+  useEffect(() => {
+    if (!isDemoOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setIsDemoOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isDemoOpen]);
+
+  const scrollLandingTabIntoView = (
+    tabId: string,
+    behavior: ScrollBehavior,
+  ) => {
+    if (pendingScrollTimeoutRef.current) {
+      clearTimeout(pendingScrollTimeoutRef.current);
+    }
+    pendingScrollTargetRef.current = tabId;
+    pendingScrollTimeoutRef.current = setTimeout(() => {
+      pendingScrollTargetRef.current = null;
+    }, 1000);
+    setActiveFeatureSectionId(tabId);
+    document
+      .getElementById(`landing-${tabId}`)
+      ?.scrollIntoView({ behavior, block: "start" });
+  };
+
+  // Reload and shared links (`/#voice`) land on that product area.
+  useEffect(() => {
+    const applyHash = (behavior: ScrollBehavior) => {
+      const tabId = tabIdFromHash(window.location.hash);
+      if (!tabId) return;
+      scrollLandingTabIntoView(tabId, behavior);
+    };
+    applyHash("auto");
+    const onLoad = () => applyHash("auto");
+    if (document.readyState !== "complete") {
+      window.addEventListener("load", onLoad);
+    }
+    const onPop = () => applyHash("smooth");
+    window.addEventListener("popstate", onPop);
+    return () => {
+      window.removeEventListener("load", onLoad);
+      window.removeEventListener("popstate", onPop);
+    };
+    // Mount-only: the hash is read from the address bar, not from React state.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -473,25 +691,55 @@ export default function HomePage() {
           activeId = tab.id;
         }
       }
+      // Hold the clicked tab active until the smooth scroll reaches it.
+      if (pendingScrollTargetRef.current) {
+        if (activeId === pendingScrollTargetRef.current) {
+          pendingScrollTargetRef.current = null;
+        } else {
+          return;
+        }
+      }
       setActiveFeatureSectionId((prev) =>
         prev === activeId ? prev : activeId,
       );
     };
 
+    // If the user takes over scrolling (wheel, touch, or keyboard), drop the
+    // lock so the scroll spy resumes tracking the real position.
+    const releasePendingTarget = () => {
+      pendingScrollTargetRef.current = null;
+    };
+
     measureActiveSection();
     window.addEventListener("scroll", measureActiveSection, { passive: true });
     window.addEventListener("resize", measureActiveSection);
+    window.addEventListener("wheel", releasePendingTarget, { passive: true });
+    window.addEventListener("touchmove", releasePendingTarget, {
+      passive: true,
+    });
+    window.addEventListener("keydown", releasePendingTarget);
     return () => {
       window.removeEventListener("scroll", measureActiveSection);
       window.removeEventListener("resize", measureActiveSection);
+      window.removeEventListener("wheel", releasePendingTarget);
+      window.removeEventListener("touchmove", releasePendingTarget);
+      window.removeEventListener("keydown", releasePendingTarget);
+      if (pendingScrollTimeoutRef.current) {
+        clearTimeout(pendingScrollTimeoutRef.current);
+      }
     };
   }, []);
 
   const scrollToLandingSection = (tabId: string) => {
-    document
-      .getElementById(`landing-${tabId}`)
-      ?.scrollIntoView({ behavior: "smooth", block: "start" });
-    setActiveFeatureSectionId(tabId);
+    const next = `#${tabId}`;
+    if (window.location.hash !== next) {
+      history.pushState(
+        null,
+        "",
+        `${window.location.pathname}${window.location.search}${next}`,
+      );
+    }
+    scrollLandingTabIntoView(tabId, "smooth");
   };
 
   /** Section-level split headlines (quick-start intro & closing, Voice/Sim columns, section rail) */
@@ -516,7 +764,7 @@ export default function HomePage() {
       <button
         type="button"
         onClick={() => scrollToLandingSection(tab.id)}
-        className={`group w-full min-w-0 rounded-2xl border px-4 py-3.5 text-left transition-all duration-200 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:ring-offset-2 md:max-w-[20rem] md:min-w-[260px] md:w-auto md:shrink-0 lg:min-w-[280px] ${
+        className={`group h-full w-full min-w-0 rounded-2xl border px-4 py-3.5 text-left transition-all duration-200 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:ring-offset-2 ${
           active
             ? "border-emerald-200/90 bg-gradient-to-br from-white via-emerald-50 to-white shadow-[0_8px_30px_-12px_rgba(16,185,129,0.35)] ring-1 ring-emerald-900/[0.06]"
             : "border-gray-100/90 bg-gray-50 hover:border-gray-200 hover:bg-white hover:shadow-sm"
@@ -540,8 +788,11 @@ export default function HomePage() {
         >
           {tab.label}
         </span>
+        {/* Between the sticky row appearing and the screen being wide enough
+            for five cards, the line under the name is dropped so every
+            product area still fits without scrolling sideways. */}
         <span
-          className={`mt-2 block text-[12px] leading-relaxed ${
+          className={`mt-2 block text-[12px] leading-relaxed md:hidden lg:block ${
             active ? "text-gray-600" : "text-gray-500"
           }`}
         >
@@ -711,12 +962,7 @@ export default function HomePage() {
   };
 
   return (
-    <div
-      className="min-h-screen bg-white"
-      style={{
-        fontFamily: "var(--font-dm-sans), system-ui, -apple-system, sans-serif",
-      }}
-    >
+    <div className="min-h-screen bg-white landing-page">
       <LandingHeader />
 
       {/* Hero — full viewport below header; mobile: main copy vertically centered, BUILT BY / FUNDED BY anchored to bottom of first screen */}
@@ -747,87 +993,185 @@ export default function HomePage() {
         <div className="pointer-events-none absolute top-20 left-1/4 h-64 w-64 rounded-full bg-emerald-100 opacity-40 blur-3xl"></div>
         <div className="pointer-events-none absolute top-40 right-1/4 h-48 w-48 rounded-full bg-blue-100 opacity-40 blur-3xl"></div>
 
-        <div className="relative z-10 mx-auto flex w-full max-w-4xl flex-1 flex-col px-4 py-8 text-center md:flex-none md:px-8 md:py-20 lg:py-24">
-          <div className="flex min-h-0 flex-1 flex-col justify-center md:flex-none">
-            <div className="mb-4 flex justify-center md:mb-6">
-              <span className="inline-block rounded-md border border-emerald-200/90 bg-emerald-50/90 px-1.5 py-0.5 text-[10px] md:text-[11px] font-semibold uppercase tracking-wider text-emerald-950 shadow-[0_1px_0_rgba(0,0,0,0.04)]">
-                Open source
+        <div className="relative z-10 mx-auto flex w-full max-w-4xl flex-1 flex-col px-4 py-8 text-center md:flex-none md:px-8 md:py-10 lg:py-12">
+          <div className="flex min-h-0 flex-col">
+            {/* Who built and funded Calibrate, read before the heading. */}
+            <p className="mx-auto mb-4 flex max-w-2xl shrink-0 flex-col items-center gap-1 text-center text-[11px] font-medium leading-snug tracking-wide text-gray-500 md:mb-6 md:block md:text-[13px] md:text-balance">
+              <span className="block md:contents">
+                <span className="font-normal text-gray-400">BUILT BY</span>{" "}
+                <a
+                  href={ARTPARK_WEBSITE_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="mx-0.5 inline cursor-pointer text-inherit underline-offset-[3px] decoration-gray-400/80 transition-colors hover:text-gray-700 hover:decoration-gray-600"
+                >
+                  <span className="whitespace-nowrap">ARTPARK</span>
+                  <img
+                    src="/artpark-mark.webp"
+                    alt=""
+                    width={32}
+                    height={32}
+                    className="ml-1 inline-block h-[1.05em] w-[1.05em] max-h-[14px] max-w-[14px] object-contain align-[-0.2em] md:max-h-4 md:max-w-4"
+                  />
+                </a>{" "}
+                @ IISc
               </span>
-            </div>
+              <span className="hidden md:inline" aria-hidden>
+                {" "}
+                ·{" "}
+              </span>
+              <span className="block md:contents">
+                <span className="font-normal text-gray-400">FUNDED BY</span>{" "}
+                <span className="font-semibold tracking-wide text-gray-800">
+                  GOVERNMENT OF KARNATAKA
+                </span>
+              </span>
+            </p>
             <h1 className="mb-4 text-4xl font-medium tracking-[-0.02em] text-gray-900 leading-[1.1] md:mb-7 md:text-6xl">
               AI agent evaluation for {"non\u2011profits"}
               <br />
             </h1>
 
             <p className="mx-auto max-w-2xl text-base text-gray-500 md:text-xl">
-              Existing AI evaluation tools are too complex or overly expensive
-              for {"non\u2011profits"} to use. Calibrate is built by ML
-              engineers with decades of experience to make AI evaluation
-              accessible with best practices baked into every step
+              Adding AI to your product is easy. Answering whether it works is
+              hard. Calibrate gives you a simple and repeatable way to find
+              errors, so you can deploy changes confidently without breaking
+              what already works.
             </p>
           </div>
 
-          <p className="mx-auto mt-10 flex max-w-2xl shrink-0 flex-col items-center gap-1 text-center text-[11px] font-medium leading-snug tracking-wide text-gray-500 md:mt-14 md:block md:text-[13px] md:text-balance">
-            <span className="block md:contents">
-              <span className="font-normal text-gray-400">BUILT BY</span>{" "}
-              <a
-                href={ARTPARK_WEBSITE_URL}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="mx-0.5 inline cursor-pointer text-inherit underline-offset-[3px] decoration-gray-400/80 transition-colors hover:text-gray-700 hover:decoration-gray-600"
-              >
-                <span className="whitespace-nowrap">ARTPARK</span>
-                <img
-                  src="/artpark-mark.webp"
-                  alt=""
-                  width={32}
-                  height={32}
-                  className="ml-1 inline-block h-[1.05em] w-[1.05em] max-h-[14px] max-w-[14px] object-contain align-[-0.2em] md:max-h-4 md:max-w-4"
-                />
-              </a>{" "}
-              @ IISc
-            </span>
-            <span className="hidden md:inline" aria-hidden>
-              {" "}
-              ·{" "}
-            </span>
-            <span className="block md:contents">
-              <span className="font-normal text-gray-400">FUNDED BY</span>{" "}
-              <span className="font-semibold tracking-wide text-gray-800">
-                GOVERNMENT OF KARNATAKA
-              </span>
-            </span>
-          </p>
+          {/* The demo, the same one /learn opens with. On a computer its
+              height comes from the height of the screen, so it always sits on
+              the first screen with the heading, without scrolling. */}
+          <div className="mx-auto mt-6 aspect-video w-full max-w-3xl md:mt-8 md:h-[min(28rem,calc(100dvh-32rem))] md:w-auto md:max-w-none">
+            <iframe
+              className="h-full w-full rounded-xl shadow-lg"
+              src={DEMO_VIDEO_EMBED_URL}
+              title={DEMO_VIDEO_TITLE}
+              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+              allowFullScreen
+            />
+          </div>
+        </div>
+      </div>
 
-          {/* Launch Video */}
-          {/* <div className="mt-8 md:mt-12 w-full max-w-3xl mx-auto">
-            <div
-              className="relative w-full"
-              style={{ paddingBottom: "56.25%" }}
-            >
-              <iframe
-                className="absolute top-0 left-0 w-full h-full rounded-xl shadow-lg"
-                src="https://www.youtube.com/embed/_VS8KQbBxKs?autoplay=1&mute=1"
-                title="Calibrate Launch Video"
-                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
-                allowFullScreen
-              />
-            </div>
-          </div> */}
+      {/* The case for evaluating at all, made before the reader meets any
+          feature. Sits between the hero and the partner logos on purpose. */}
+      <div
+        id="why-calibrate"
+        className="bg-gray-50 py-16 md:py-24 px-4 md:px-8 lg:px-12 border-y border-gray-100 scroll-mt-20"
+      >
+        <WhyCalibrateSection />
+      </div>
+
+      {/* Use Cases Section */}
+      <div
+        id="use-cases"
+        className="bg-white py-16 md:py-24 px-4 md:px-8 lg:px-12 scroll-mt-20"
+      >
+        <div className="max-w-6xl mx-auto">
+          <div className="text-center mb-10 md:mb-14">
+            <h2 className="text-3xl md:text-4xl lg:text-5xl font-medium text-gray-900 mb-4 md:mb-6 leading-[1.1] tracking-[-0.02em]">
+              Trusted by mission-driven teams
+            </h2>
+            <p className="text-base md:text-xl text-gray-500 max-w-2xl mx-auto">
+              How non-profits use Calibrate to build AI products responsibly
+            </p>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 md:gap-6">
+            {USE_CASES.map((useCase) => (
+              <div
+                key={useCase.name}
+                className="flex flex-col rounded-2xl border border-gray-200 bg-white p-6 md:p-7 shadow-sm text-left"
+              >
+                <img
+                  src={useCase.logo}
+                  alt={`${useCase.name} logo`}
+                  className="h-16 md:h-20 w-auto max-w-[200px] object-contain object-left mb-5 md:mb-6"
+                />
+                <h3 className="text-xl md:text-2xl font-semibold text-gray-900 mb-5">
+                  {useCase.name}
+                </h3>
+                <p className="text-sm font-semibold text-gray-400 mb-1.5">
+                  What they do
+                </p>
+                <p className="text-sm md:text-[15px] text-gray-600 leading-relaxed mb-5">
+                  {useCase.whatTheyDo}
+                </p>
+                <p className="text-sm font-semibold text-gray-400 mb-2">
+                  Use case
+                </p>
+                <ul className="space-y-2">
+                  {useCase.useCase.map((point) => {
+                    const text = typeof point === "string" ? point : point.text;
+                    return (
+                      <li
+                        key={text}
+                        className="flex gap-2.5 text-sm md:text-[15px] text-gray-600 leading-relaxed"
+                      >
+                        <span
+                          className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-gray-300"
+                          aria-hidden
+                        />
+                        <span>
+                          {typeof point === "string" ? (
+                            text
+                          ) : (
+                            <a
+                              href={point.href}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="font-medium text-emerald-700 underline underline-offset-2 hover:text-emerald-800 transition-colors cursor-pointer"
+                            >
+                              {text}
+                            </a>
+                          )}
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ul>
+                {useCase.quote && (
+                  <figure className="mt-6 pt-5 border-t border-gray-100">
+                    <blockquote className="text-sm md:text-[15px] italic text-gray-700 leading-relaxed">
+                      &ldquo;{useCase.quote}&rdquo;
+                    </blockquote>
+                    {useCase.quoteHref && (
+                      <a
+                        href={useCase.quoteHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="mt-3 inline-flex items-center gap-1 text-sm font-medium text-emerald-700 hover:text-emerald-800 transition-colors cursor-pointer"
+                      >
+                        Read the story
+                      </a>
+                    )}
+                  </figure>
+                )}
+              </div>
+            ))}
+          </div>
         </div>
       </div>
 
       {/* Feature sections — md+: sticky nav row then sections; mobile: each section’s button directly above its content */}
-      <div className="px-6 pb-20 pt-8 md:px-8 md:pb-20 md:pt-12 lg:px-12 lg:pt-14">
+      {/* The header's "How it works" link lands here: this is the walk through
+          of what Calibrate does, area by area. */}
+      <div
+        id="how-it-works"
+        className="px-6 pb-20 pt-8 md:px-8 md:pb-20 md:pt-12 lg:px-12 lg:pt-14 scroll-mt-20"
+      >
         <div className="mx-auto flex max-w-7xl flex-col">
           <nav
             aria-label="Product areas"
-            className="sticky top-0 z-40 -mx-6 mb-8 hidden justify-center bg-white px-6 py-2 md:mx-0 md:mb-10 md:flex md:overflow-x-auto md:scroll-smooth md:px-0 md:py-3 lg:mb-12 hide-scrollbar"
+            className="sticky top-[4.5rem] z-40 -mx-6 mb-8 hidden justify-center bg-white px-6 py-2 md:mx-0 md:mb-10 md:flex md:overflow-x-auto md:scroll-smooth md:px-0 md:py-3 lg:mb-12 hide-scrollbar"
             style={{ scrollbarWidth: "none", msOverflowStyle: "none" }}
           >
-            <div className="flex w-max max-w-full flex-row flex-nowrap gap-3">
+            {/* The cards share the row evenly, so every product area is on
+                screen without scrolling sideways. */}
+            <div className="flex w-full flex-row flex-nowrap gap-3">
               {tabs.map((tab, index) => (
-                <div key={tab.id}>
+                <div key={tab.id} className="min-w-0 flex-1 lg:min-w-[170px]">
                   {renderLandingProductNavButton(tab, index)}
                 </div>
               ))}
@@ -837,7 +1181,7 @@ export default function HomePage() {
           <div className="flex min-w-0 flex-col gap-24 md:gap-24 lg:gap-28">
             {tabs.map((tab, tabIndex) => (
               <div key={tab.id} className="flex flex-col gap-10 md:gap-0">
-                <div className="sticky top-0 z-30 -mx-6 bg-white/95 px-6 py-3 backdrop-blur-sm md:hidden">
+                <div className="sticky top-[4.5rem] z-30 -mx-6 bg-white/95 px-6 py-3 backdrop-blur-sm md:hidden">
                   {renderLandingProductNavButton(tab, tabIndex)}
                 </div>
                 <section
@@ -857,8 +1201,20 @@ export default function HomePage() {
         </div>
       </div>
 
+      {/* Driving Calibrate from the coding agent the reader already uses. The
+          header's "Coding agents" link lands here. */}
+      <div
+        id="coding-agents"
+        className="bg-gray-50 py-16 md:py-24 px-4 md:px-8 lg:px-12 scroll-mt-20"
+      >
+        <CodingAgentsSection />
+      </div>
+
       {/* Open source — procurement & trust */}
-      <div className="bg-gray-50 py-16 md:py-24 px-4 md:px-8 lg:px-12 border-y border-gray-100">
+      <div
+        id="open-source"
+        className="bg-gray-50 py-16 md:py-24 px-4 md:px-8 lg:px-12 border-y border-gray-100 scroll-mt-20"
+      >
         <div className="max-w-5xl mx-auto text-center mb-10 md:mb-14">
           <h2 className="text-3xl md:text-4xl lg:text-[2.5rem] font-medium text-gray-900 mb-3 md:mb-4 leading-[1.15] tracking-[-0.02em] text-balance">
             Proudly open source
@@ -1009,7 +1365,10 @@ export default function HomePage() {
       </div>
 
       {/* Integrations Section */}
-      <div className="bg-white py-16 md:py-24 px-4 md:px-8 lg:px-12">
+      <div
+        id="integrations"
+        className="bg-white py-16 md:py-24 px-4 md:px-8 lg:px-12 scroll-mt-20"
+      >
         <div className="max-w-5xl mx-auto text-center">
           <h2 className="text-3xl md:text-4xl lg:text-5xl font-medium text-gray-900 mb-4 md:mb-6 leading-[1.1] tracking-[-0.02em]">
             Works with any AI agent stack
@@ -1029,7 +1388,6 @@ export default function HomePage() {
             className="inline-flex items-center gap-2 px-5 md:px-6 py-2.5 md:py-3 text-sm md:text-base font-medium bg-gray-900 text-white rounded-lg hover:bg-gray-800 transition-colors cursor-pointer"
           >
             See all integrations
-            <span>→</span>
           </a>
           {/* <a
             href="https://forms.gle/AoGE6DMs7N4DNAK2A"
@@ -1122,20 +1480,58 @@ export default function HomePage() {
               className="inline-flex items-center justify-center gap-2 md:gap-3 px-6 md:px-8 py-3 md:py-4 bg-white hover:bg-gray-100 text-gray-800 text-sm md:text-base font-medium rounded-xl transition-all duration-200 cursor-pointer"
             >
               Get started for free
-              <span aria-hidden>→</span>
             </Link>
-            <a
-              href={process.env.NEXT_PUBLIC_DOCS_URL}
-              target="_blank"
-              rel="noopener noreferrer"
+            {/* Plays the demo in front of the page, so the reader does not
+                lose their place. */}
+            <button
+              type="button"
+              onClick={() => setIsDemoOpen(true)}
               className="inline-flex items-center justify-center gap-2 md:gap-3 px-6 md:px-8 py-3 md:py-4 border border-white/40 text-white hover:bg-white/10 text-sm md:text-base font-medium rounded-xl transition-all duration-200 cursor-pointer"
             >
-              Read the docs
-              <span aria-hidden>→</span>
-            </a>
+              See the demo
+            </button>
           </div>
         </div>
       </div>
+
+      {/* Only on screen while it is open, so closing it stops the video. */}
+      {isDemoOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={DEMO_VIDEO_TITLE}
+          onClick={() => setIsDemoOpen(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
+        >
+          <div
+            className="w-full max-w-4xl"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="mb-3 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setIsDemoOpen(false)}
+                aria-label="Close the demo"
+                className="rounded-lg px-3 py-1.5 text-sm font-medium text-white hover:bg-white/10 transition-colors cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+            <div
+              className="relative w-full"
+              style={{ paddingBottom: "56.25%" }}
+            >
+              <iframe
+                className="absolute top-0 left-0 h-full w-full rounded-xl shadow-lg"
+                src={`${DEMO_VIDEO_EMBED_URL}?autoplay=1`}
+                title={DEMO_VIDEO_TITLE}
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                allowFullScreen
+              />
+            </div>
+          </div>
+        </div>
+      )}
 
       <LandingFooter />
     </div>

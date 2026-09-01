@@ -1,20 +1,22 @@
 "use client";
 
 import React, { useState, useEffect, useCallback } from "react";
-import Link from "next/link";
 import { useAccessToken } from "@/hooks";
 import { reportError } from "@/lib/reportError";
-import { EvaluatorTypePill, OutputTypePill } from "@/components/EvaluatorPills";
+import { PreBuiltPill } from "@/components/EvaluatorPills";
 import { DeleteConfirmationDialog } from "@/components/DeleteConfirmationDialog";
 import { AddEvaluatorsDialog } from "@/components/agent-tabs/AddEvaluatorsDialog";
 import { CreateEvaluatorFlow } from "@/components/evaluators/CreateEvaluatorFlow";
+import { EvaluatorPreviewModal } from "@/components/evaluators/EvaluatorPreviewModal";
 import {
+  isDefaultEvaluator,
   type EvaluatorData,
   fetchAllEvaluators,
   fetchAgentEvaluators,
   addEvaluatorsToAgent,
   detachEvaluatorFromAgent,
   deleteEvaluator,
+  canDeleteEvaluator,
 } from "@/lib/evaluatorApi";
 
 // Two remove flavours share one confirmation dialog:
@@ -30,14 +32,22 @@ const ADD_BUTTON_CLASS =
 const CREATE_BUTTON_CLASS =
   "h-9 md:h-10 px-3 md:px-4 rounded-md text-sm md:text-base font-medium border cursor-pointer transition-colors bg-emerald-500/12 border-emerald-500/45 text-emerald-950 dark:text-emerald-100 hover:bg-emerald-500/22 dark:hover:bg-emerald-500/18";
 
-// Agent tests only use next-reply (`llm`) and conversation evaluators.
-const AGENT_EVALUATOR_TYPES = new Set(["llm", "conversation"]);
+// Full-conversation evaluators are hidden for now, so a conversation agent
+// lists only the next-reply (`llm`) ones. A general (non-conversational,
+// one-input-one-output) agent only takes output-type evaluators instead.
+function agentEvaluatorTypes(agentNature: "conversation" | "general") {
+  return agentNature === "general"
+    ? new Set(["llm-general"])
+    : new Set(["llm"]);
+}
 
 export function EvaluatorsTabContent({
   agentUuid,
+  agentNature = "conversation",
 }: {
   agentUuid: string;
   agentName?: string;
+  agentNature?: "conversation" | "general";
 }) {
   const backendAccessToken = useAccessToken();
 
@@ -60,6 +70,13 @@ export function EvaluatorsTabContent({
   const [deleteMode, setDeleteMode] = useState<DeleteMode>("remove");
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
+
+  // The evaluator whose prompt is on show, opened from a card's cover or its
+  // "View" button. Null until one is clicked.
+  const [previewEvaluator, setPreviewEvaluator] = useState<{
+    uuid: string;
+    name: string;
+  } | null>(null);
 
   const loadAttached = useCallback(async () => {
     if (!backendAccessToken) return;
@@ -196,11 +213,12 @@ export function EvaluatorsTabContent({
 
   // Library minus already-attached — what the Add dialog can offer.
   const attachedUuids = new Set(attachedEvaluators.map((e) => e.uuid));
+  const evaluatorTypes = agentEvaluatorTypes(agentNature);
   const availableEvaluators = allEvaluators.filter(
     (e) =>
       !attachedUuids.has(e.uuid) &&
       e.evaluator_type != null &&
-      AGENT_EVALUATOR_TYPES.has(e.evaluator_type),
+      evaluatorTypes.has(e.evaluator_type),
   );
 
   const deleteDialogTitle =
@@ -209,10 +227,11 @@ export function EvaluatorsTabContent({
     deleteMode === "permanent"
       ? `Permanently deleting "${deleteTarget?.name ?? ""}" will remove it from every agent that uses it and cannot be undone.`
       : `Are you sure you want to remove "${deleteTarget?.name ?? ""}" from this agent? The evaluator will stay in your library and on any other agents that use it.`;
-  // Every evaluator is now permanently deletable — org-scoped default forks
-  // included (the backend permits DELETE on them, only true seed templates 403,
-  // and those are never returned to an org).
-  const canPermanentlyDelete = !!deleteTarget;
+  // Org-scoped default forks are permanently deletable too. The exception is
+  // an evaluator the product needs, which says so with `is_protected`;
+  // detaching it from this agent is still fine.
+  const canPermanentlyDelete =
+    !!deleteTarget && canDeleteEvaluator(deleteTarget);
 
   const renderHeaderButtons = () => (
     <div className="flex flex-wrap items-center gap-2 md:gap-3">
@@ -241,14 +260,11 @@ export function EvaluatorsTabContent({
           carries its own call-to-action. */}
       {attachedEvaluators.length > 0 && (
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-5 md:mb-6">
-          <div>
-            <h2 className="text-base md:text-lg font-semibold text-foreground">
-              Evaluators
-            </h2>
-            <p className="text-sm text-muted-foreground mt-0.5">
-              LLM judges for evaluating the agent&rsquo;s responses
-            </p>
-          </div>
+          {/* No heading: the tab strip above already says Evaluators. */}
+          <p className="text-sm md:text-base text-muted-foreground">
+            LLM judges for evaluating the agent&rsquo;s{" "}
+            {agentNature === "general" ? "output" : "responses"}
+          </p>
           {renderHeaderButtons()}
         </div>
       )}
@@ -303,8 +319,9 @@ export function EvaluatorsTabContent({
             No evaluators added yet
           </h3>
           <p className="text-sm md:text-base text-muted-foreground mb-3 md:mb-4 text-center max-w-md">
-            Choose the LLM judges to evaluate the agent&rsquo;s responses. Add
-            an existing one from your list of evaluators or create a new one.
+            Choose the LLM judges to evaluate the agent&rsquo;s{" "}
+            {agentNature === "general" ? "output" : "responses"}. Add an
+            existing one from your list of evaluators or create a new one.
           </p>
           <div className="flex flex-wrap items-center justify-center gap-2 md:gap-3">
             <button
@@ -330,37 +347,53 @@ export function EvaluatorsTabContent({
             return (
               <div
                 key={evaluator.uuid}
-                className="relative border border-border rounded-xl bg-background dark:bg-muted px-4 py-4 md:px-5 md:py-4 transition-colors"
+                data-tour="evaluator-card"
+                data-evaluator-name={evaluator.name}
+                className="relative border border-border rounded-xl bg-background dark:bg-muted px-4 py-3 md:px-5 md:py-3 transition-colors cursor-pointer hover:bg-muted/20 dark:hover:bg-accent"
               >
-                <div className="flex items-start justify-between gap-3">
+                {/* Covers the whole card so clicking anywhere opens the preview,
+                    and the buttons still sit above it. */}
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPreviewEvaluator({
+                      uuid: evaluator.uuid,
+                      name: evaluator.name,
+                    })
+                  }
+                  aria-label={`Open ${evaluator.name}`}
+                  className="absolute inset-0 rounded-xl z-0 cursor-pointer"
+                />
+                <div className="relative z-10 pointer-events-none flex items-start justify-between gap-3">
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2 flex-wrap">
-                      <h3 className="text-base md:text-lg font-semibold text-foreground">
+                      <h3 className="text-base font-semibold text-foreground">
                         {evaluator.name}
                       </h3>
-                      {evaluator.evaluator_type && (
-                        <EvaluatorTypePill
-                          evaluatorType={evaluator.evaluator_type}
-                        />
-                      )}
-                      {evaluator.output_type && (
-                        <OutputTypePill outputType={evaluator.output_type} />
-                      )}
+                      {/* Only "where did this come from". What it judges and
+                          how it scores are in the evaluator itself. */}
+                      {isDefaultEvaluator(evaluator) && <PreBuiltPill />}
                     </div>
                     {evaluator.description && (
-                      <p className="text-sm text-muted-foreground mt-2 leading-relaxed">
+                      <p className="text-sm text-muted-foreground mt-0.5">
                         {evaluator.description}
                       </p>
                     )}
                   </div>
-                  <div className="flex items-center gap-1 flex-shrink-0">
-                    <Link
-                      href={`/evaluators/${evaluator.uuid}`}
+                  <div className="flex items-center gap-1 flex-shrink-0 pointer-events-auto">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPreviewEvaluator({
+                          uuid: evaluator.uuid,
+                          name: evaluator.name,
+                        })
+                      }
                       className="h-8 md:h-9 px-3 rounded-md text-xs md:text-sm font-medium border border-border bg-background hover:bg-muted/50 transition-colors cursor-pointer inline-flex items-center"
                       title="View evaluator"
                     >
                       View
-                    </Link>
+                    </button>
                     <button
                       onClick={() => openRemoveDialog(evaluator)}
                       className="h-8 md:h-9 px-3 rounded-md text-xs md:text-sm font-medium border border-border bg-background hover:bg-muted/50 transition-colors cursor-pointer"
@@ -381,6 +414,12 @@ export function EvaluatorsTabContent({
         isOpen={addDialogOpen}
         availableEvaluators={availableEvaluators}
         onClose={() => setAddDialogOpen(false)}
+        // Deleted from the workspace, so it leaves this list too, otherwise
+        // the row it was on stays and opens nothing.
+        onEvaluatorDeleted={(uuid) =>
+          setAllEvaluators((prev) => prev.filter((e) => e.uuid !== uuid))
+        }
+        onCreateEvaluator={() => setCreateFlowOpen(true)}
         onAdd={handleAddEvaluators}
       />
 
@@ -390,7 +429,8 @@ export function EvaluatorsTabContent({
         onClose={() => setCreateFlowOpen(false)}
         existingEvaluators={allEvaluators}
         onCreated={handleCreated}
-        useCaseGroups={["conversation"]}
+        // Single-type only, so the flow skips the "what is this for?" step.
+        useCaseTypes={agentNature === "general" ? ["llm-general"] : ["llm"]}
       />
 
       {/* Shared detach/delete confirmation */}
@@ -434,6 +474,12 @@ export function EvaluatorsTabContent({
             )}
           </div>
         }
+      />
+
+      <EvaluatorPreviewModal
+        evaluatorUuid={previewEvaluator?.uuid ?? null}
+        evaluatorName={previewEvaluator?.name}
+        onClose={() => setPreviewEvaluator(null)}
       />
     </div>
   );

@@ -13,11 +13,14 @@ class MockResizeObserver {
 }
 
 beforeAll(() => {
-  (global as unknown as { ResizeObserver: typeof MockResizeObserver }).ResizeObserver =
-    MockResizeObserver;
+  (
+    global as unknown as { ResizeObserver: typeof MockResizeObserver }
+  ).ResizeObserver = MockResizeObserver;
 });
 
-function makeVersion(overrides: Partial<Parameters<typeof VersionCard>[0]["version"]> = {}) {
+function makeVersion(
+  overrides: Partial<Parameters<typeof VersionCard>[0]["version"]> = {},
+) {
   return {
     uuid: "v-1",
     version_number: 1,
@@ -47,6 +50,25 @@ function setup(props: Partial<React.ComponentProps<typeof VersionCard>> = {}) {
   const utils = render(<VersionCard {...merged} />);
   return { ...utils, onSetLive, props: merged };
 }
+
+describe("VersionCard with no judge behind it", () => {
+  it("shows no Model and no Prompt when the evaluator has neither", () => {
+    setup({
+      version: makeVersion({ judge_model: "", system_prompt: "" }),
+      isDefault: true,
+      isLive: true,
+    });
+    expect(screen.queryByText("Model")).not.toBeInTheDocument();
+    expect(screen.queryByText("Prompt")).not.toBeInTheDocument();
+  });
+
+  it("still shows them when the evaluator has a judge", () => {
+    setup({ isDefault: true, isLive: true });
+    expect(screen.getByText("Model")).toBeInTheDocument();
+    expect(screen.getByText("gpt-4o")).toBeInTheDocument();
+    expect(screen.getByText("Prompt")).toBeInTheDocument();
+  });
+});
 
 describe("VersionCard", () => {
   it("renders judge model", () => {
@@ -172,10 +194,9 @@ describe("VersionCard", () => {
 
     expect(await screen.findByText("Copied")).toBeInTheDocument();
 
-    await waitFor(
-      () => expect(screen.getByText("Copy")).toBeInTheDocument(),
-      { timeout: 3000 },
-    );
+    await waitFor(() => expect(screen.getByText("Copy")).toBeInTheDocument(), {
+      timeout: 3000,
+    });
   }, 10000);
 
   it("renders variables section when variables are present", () => {
@@ -326,6 +347,19 @@ describe("VersionCard", () => {
       });
       setup({ isLive: true });
       expect(screen.queryByText("View more")).not.toBeInTheDocument();
+    });
+
+    it("shows the full prompt with no clipped box and no View more on the selected-detail pane, even when it overflows", () => {
+      Object.defineProperty(HTMLElement.prototype, "scrollHeight", {
+        configurable: true,
+        value: 500,
+      });
+      setup({ isLive: true, isSelectedDetail: true });
+
+      expect(screen.queryByText("View more")).not.toBeInTheDocument();
+      const pre = screen.getByText("You are a helpful judge.");
+      expect(pre.className).not.toMatch(/max-h-\[7\.5rem\]/);
+      expect(pre.className).not.toMatch(/overflow-hidden/);
     });
   });
 });

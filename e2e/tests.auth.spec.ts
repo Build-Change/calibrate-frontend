@@ -12,6 +12,7 @@
 //
 // Run with `npm run test:e2e:integration` (needs a backend, see e2e/README.md).
 import { test, expect } from "./fixtures";
+import { chooseTestType, waitForOrgReady } from "./helpers";
 
 test.describe("Tests page (authenticated, real backend)", () => {
   test("opens the Create test dialog through to the editor, then closes", async ({
@@ -20,29 +21,29 @@ test.describe("Tests page (authenticated, real backend)", () => {
     const name = `E2E Test ${Date.now()}`;
 
     await page.goto("/tests");
+    await waitForOrgReady(page);
     // Page header from src/app/tests/page.tsx (<h1>LLM Tests</h1>).
     await expect(
-      page.getByRole("heading", { name: "LLM Tests" }),
+      page.getByRole("heading", { name: "LLM Tests", exact: true }),
     ).toBeVisible({ timeout: 20000 });
 
     // "Create test" appears either top-right (when tests exist) or inside the
     // empty-state placeholder card — both carry the same label, so .first().
-    await page
-      .getByRole("button", { name: "Create test" })
-      .first()
-      .click();
+    await page.getByRole("button", { name: "Create test" }).first().click();
 
     // Phase 1: the two-phase create flow opens on a centred type picker.
-    // Heading "Create a test" + label "Select the type of test" are from the
-    // intro block in AddTestDialog.tsx (~line 2935).
+    // Heading "Create a test" + the label above the type cards are from the
+    // type-picker block in AddTestDialog.tsx.
     await expect(
-      page.getByRole("heading", { name: "Create a test" }),
+      page.getByRole("heading", { name: "Create a test", exact: true }),
     ).toBeVisible({ timeout: 20000 });
-    await expect(page.getByText("Select the type of test")).toBeVisible();
+    await expect(
+      page.getByText("Select what you want to test about the agent"),
+    ).toBeVisible();
 
-    // Pick the "Next reply test" card (TEST_TYPE_OPTIONS[0].title) to animate
-    // into the full editor. This mounts the bulk of AddTestDialog.
-    await page.getByRole("button", { name: "Next reply test" }).click();
+    // Pick the next-reply card, then "Next", to animate into the full editor.
+    // This mounts the bulk of AddTestDialog.
+    await chooseTestType(page);
 
     // Phase 2: the editor. The next-reply/evaluator tab renders a "Test name"
     // label + input with placeholder "Your test name" (AddTestDialog.tsx
@@ -53,36 +54,36 @@ test.describe("Tests page (authenticated, real backend)", () => {
     await nameInput.fill(name);
     await expect(nameInput).toHaveValue(name);
 
-    // Close via the editor footer's "Back" button — it calls onClose directly
+    // Close via the editor's X in the top-right — it calls onClose directly
     // (no discard-changes guard), which unmounts the dialog.
-    await page.getByRole("button", { name: "Back", exact: true }).click();
+    await page.getByRole("button", { name: "Close", exact: true }).click();
     await expect(nameInput).toHaveCount(0, { timeout: 15000 });
   });
 
   test("opens the Bulk upload modal, then closes", async ({ page }) => {
     await page.goto("/tests");
+    await waitForOrgReady(page);
     await expect(
-      page.getByRole("heading", { name: "LLM Tests" }),
+      page.getByRole("heading", { name: "LLM Tests", exact: true }),
     ).toBeVisible({ timeout: 20000 });
 
     // "Bulk upload" appears top-right or in the empty-state card — .first().
-    await page
-      .getByRole("button", { name: "Bulk upload" })
-      .first()
-      .click();
+    await page.getByRole("button", { name: "Bulk upload" }).first().click();
 
-    // Heading "Bulk upload tests" + the "Select the type of test" label are
-    // from BulkUploadTestsModal.tsx (~line 1298, ~1332).
+    // Heading "Bulk upload tests" + the "Select what you want to test about
+    // the agent" label are from BulkUploadTestsModal.tsx.
     await expect(
-      page.getByRole("heading", { name: "Bulk upload tests" }),
+      page.getByRole("heading", { name: "Bulk upload tests", exact: true }),
     ).toBeVisible({ timeout: 20000 });
-    await expect(page.getByText("Select the type of test")).toBeVisible();
-
-    // Close via the modal's "Cancel" button (backdrop is intentionally
-    // non-dismissing here).
-    await page.getByRole("button", { name: "Cancel", exact: true }).click();
     await expect(
-      page.getByRole("heading", { name: "Bulk upload tests" }),
+      page.getByText("Select what you want to test about the agent"),
+    ).toBeVisible();
+
+    // Close via the picker's close button (backdrop is intentionally
+    // non-dismissing here, and the first step has no Cancel).
+    await page.getByRole("button", { name: "Close", exact: true }).click();
+    await expect(
+      page.getByRole("heading", { name: "Bulk upload tests", exact: true }),
     ).toHaveCount(0, { timeout: 15000 });
   });
 
@@ -100,24 +101,24 @@ test.describe("Tests page (authenticated, real backend)", () => {
     page,
   }) => {
     await page.goto("/tests");
+    await waitForOrgReady(page);
     await expect(
-      page.getByRole("heading", { name: "LLM Tests" }),
+      page.getByRole("heading", { name: "LLM Tests", exact: true }),
     ).toBeVisible({ timeout: 20000 });
 
-    await page
-      .getByRole("button", { name: "Bulk upload" })
-      .first()
-      .click();
+    await page.getByRole("button", { name: "Bulk upload" }).first().click();
     await expect(
-      page.getByRole("heading", { name: "Bulk upload tests" }),
+      page.getByRole("heading", { name: "Bulk upload tests", exact: true }),
     ).toBeVisible({ timeout: 20000 });
 
-    // Pick the "Tool Call" type card. Scope to the modal — the /tests page
-    // behind it also has "Tool Call" filter pills, which would make a bare
-    // name match ambiguous. Inside the modal the card's accessible name is
-    // "Tool Call" + its description line, so match on a substring.
+    // Pick the tool call option on the type picker, then press Next to reach
+    // the upload step. Scope to the modal — the /tests page behind it also
+    // has "Tool Call" filter pills.
     const bulkModal = page.locator(".fixed.inset-0.z-50");
-    await bulkModal.getByRole("button", { name: /Tool Call/ }).click();
+    await bulkModal
+      .getByRole("button", { name: /Does the agent use the right tool\?/ })
+      .click();
+    await bulkModal.getByRole("button", { name: "Next", exact: true }).click();
 
     // A valid tool-call CSV: header exactly matches the modal's required
     // columns, one row whose conversation_history is a JSON array ending on a
@@ -169,7 +170,7 @@ test.describe("Tests page (authenticated, real backend)", () => {
 
     await page.getByRole("button", { name: "Cancel", exact: true }).click();
     await expect(
-      page.getByRole("heading", { name: "Bulk upload tests" }),
+      page.getByRole("heading", { name: "Bulk upload tests", exact: true }),
     ).toHaveCount(0, { timeout: 15000 });
   });
 
@@ -186,20 +187,18 @@ test.describe("Tests page (authenticated, real backend)", () => {
     const name = `E2E Editor ${Date.now()}`;
 
     await page.goto("/tests");
+    await waitForOrgReady(page);
     await expect(
-      page.getByRole("heading", { name: "LLM Tests" }),
+      page.getByRole("heading", { name: "LLM Tests", exact: true }),
     ).toBeVisible({ timeout: 20000 });
 
-    await page
-      .getByRole("button", { name: "Create test" })
-      .first()
-      .click();
+    await page.getByRole("button", { name: "Create test" }).first().click();
     await expect(
-      page.getByRole("heading", { name: "Create a test" }),
+      page.getByRole("heading", { name: "Create a test", exact: true }),
     ).toBeVisible({ timeout: 20000 });
 
-    // Into the full editor via the "Next reply test" card (TEST_TYPE_OPTIONS[0]).
-    await page.getByRole("button", { name: "Next reply test" }).click();
+    // Into the full editor via the next-reply card, then "Next".
+    await chooseTestType(page);
 
     const nameInput = page.getByPlaceholder("Your test name");
     await expect(nameInput).toBeVisible({ timeout: 20000 });
@@ -237,7 +236,7 @@ test.describe("Tests page (authenticated, real backend)", () => {
       .getByRole("button", { name: "Delete test" })
       .click();
     await expect(
-      page.getByRole("heading", { name: "Delete test" }),
+      page.getByRole("heading", { name: "Delete test", exact: true }),
     ).toBeVisible({ timeout: 15000 });
     await page.getByRole("button", { name: "Delete", exact: true }).click();
     await expect(page.getByText(name, { exact: true })).toHaveCount(0, {

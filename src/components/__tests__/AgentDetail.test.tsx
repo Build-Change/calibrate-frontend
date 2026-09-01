@@ -1,3 +1,4 @@
+import React from "react";
 import { render, screen, setupUser, waitFor, act } from "@/test-utils";
 import { signOut } from "next-auth/react";
 import { AgentDetail } from "../AgentDetail";
@@ -7,6 +8,7 @@ const usePageErrorStateMock = jest.fn();
 const useVerifyConnectionMock = jest.fn();
 const useOpenRouterModelsMock = jest.fn();
 const findModelInProvidersMock = jest.fn();
+const useAgentHasRunsMock = jest.fn();
 
 jest.mock("../../hooks", () => ({
   __esModule: true,
@@ -15,6 +17,7 @@ jest.mock("../../hooks", () => ({
   useVerifyConnection: () => useVerifyConnectionMock(),
   useOpenRouterModels: () => useOpenRouterModelsMock(),
   findModelInProviders: (...args: any[]) => findModelInProvidersMock(...args),
+  useAgentHasRuns: (...args: any[]) => useAgentHasRunsMock(...args),
 }));
 
 jest.mock("../../lib/reportError", () => ({
@@ -27,9 +30,17 @@ jest.mock("../../lib/reportError", () => ({
 // not the internals of each tab.
 jest.mock("../agent-tabs", () => ({
   __esModule: true,
-  AgentTabContent: () => <div data-testid="agent-tab-content">AgentTabContent</div>,
+  AgentTabContent: () => (
+    <div data-testid="agent-tab-content">AgentTabContent</div>
+  ),
   AgentConnectionTabContent: (props: any) => (
     <div data-testid="connection-tab-content">
+      <span data-testid="connection-supports-benchmark">
+        {String(props.connectionConfig.supports_benchmark)}
+      </span>
+      <span data-testid="connection-benchmark-provider">
+        {String(props.connectionConfig.benchmark_provider)}
+      </span>
       <input
         aria-label="agent-url"
         value={props.agentUrl}
@@ -61,13 +72,41 @@ jest.mock("../agent-tabs", () => ({
       </button>
     </div>
   ),
-  ToolsTabContent: () => <div data-testid="tools-tab-content">ToolsTabContent</div>,
+  ToolsTabContent: () => (
+    <div data-testid="tools-tab-content">ToolsTabContent</div>
+  ),
   DataExtractionTabContent: () => (
-    <div data-testid="data-extraction-tab-content">DataExtractionTabContent</div>
+    <div data-testid="data-extraction-tab-content">
+      DataExtractionTabContent
+    </div>
   ),
   TestsTabContent: (props: any) => (
     <div data-testid="tests-tab-content">
-      TestsTabContent-{props.agentType}
+      TestsTabContent-{props.agentType}-{props.agentNature}
+      <button onClick={() => props.onAgentDefaultsAttached?.()}>
+        AttachDefaultEvaluator
+      </button>
+      <button onClick={() => props.onEnableBenchmark?.("google")}>
+        EnableBenchmarkFromTests
+      </button>
+    </div>
+  ),
+  RunsTabContent: (props: any) => (
+    <div data-testid="runs-tab-content">RunsTabContent-{props.agentUuid}</div>
+  ),
+  EvaluatorsTabContent: (props: any) => {
+    // Mounted once per `key` value: a ref initialized on mount lets a test
+    // tell "still the same instance" apart from "remounted from scratch".
+    const mountId = React.useRef(Math.random()).current;
+    return (
+      <div data-testid="evaluators-tab-content" data-mount-id={mountId}>
+        EvaluatorsTabContent-{props.agentUuid}-{props.agentNature}
+      </div>
+    );
+  },
+  TracesTabContent: (props: any) => (
+    <div data-testid="traces-tab-content">
+      TracesTabContent-{props.agentUuid}
     </div>
   ),
   SettingsTabContent: () => (
@@ -85,7 +124,9 @@ jest.mock("../VerifyRequestPreviewDialog", () => ({
   VerifyRequestPreviewDialog: (props: any) =>
     props.open ? (
       <div data-testid="verify-request-dialog">
-        <button onClick={() => props.onConfirm([{ role: "user", content: "hi" }])}>
+        <button
+          onClick={() => props.onConfirm([{ role: "user", content: "hi" }])}
+        >
           ConfirmVerify
         </button>
         <button onClick={props.onClose}>CloseVerifyDialog</button>
@@ -94,6 +135,11 @@ jest.mock("../VerifyRequestPreviewDialog", () => ({
 }));
 
 const originalBackendUrl = process.env.NEXT_PUBLIC_BACKEND_URL;
+
+// The global next/navigation mock in jest.setup.ts hands every component the
+// same router object, so this is the push AgentDetail calls.
+const pushMock = (jest.requireMock("next/navigation") as any).useRouter()
+  .push as jest.Mock;
 
 function jsonResponse(body: any, overrides: Partial<Response> = {}) {
   return {
@@ -107,6 +153,18 @@ function jsonResponse(body: any, overrides: Partial<Response> = {}) {
   } as unknown as Response;
 }
 
+// A visited tab stays mounted and is merely hidden, so "is on the page" proves
+// nothing about which tab is showing. AgentDetail wraps each tab's content in a
+// div that gets the `hidden` class while that tab is not the active one, and
+// jsdom does not apply Tailwind, so the class is what we check.
+function tabWrapper(testId: string) {
+  return screen.getByTestId(testId).parentElement as HTMLElement;
+}
+
+function expectVisibleTab(testId: string, hiddenTestId: string) {
+  expect(tabWrapper(testId)).not.toHaveClass("hidden");
+  expect(tabWrapper(hiddenTestId)).toHaveClass("hidden");
+}
 
 async function clickLastSaveButton(user: ReturnType<typeof setupUser>) {
   const saveBtns = screen.getAllByRole("button", { name: "Save" });
@@ -194,6 +252,10 @@ beforeEach(() => {
   useVerifyConnectionMock.mockReturnValue({ ...defaultVerify });
   useOpenRouterModelsMock.mockReturnValue({ providers: [] });
   findModelInProvidersMock.mockReturnValue(null);
+  useAgentHasRunsMock.mockReturnValue({
+    hasRuns: true,
+    markHasRuns: jest.fn(),
+  });
   (signOut as jest.Mock).mockClear();
   jest.useRealTimers();
 });
@@ -218,20 +280,122 @@ describe("AgentDetail", () => {
     // Data extraction tab is temporarily hidden (extraction UI removed for now)
     expect(screen.queryByText("Data extraction")).not.toBeInTheDocument();
     expect(screen.getByText("Tests")).toBeInTheDocument();
+    expect(screen.getByText("Traces")).toBeInTheDocument();
     expect(screen.getByText("Settings")).toBeInTheDocument();
   });
 
-  it("renders a connection agent's Connection tab by default with unverified badge", async () => {
+  it("opens a connection agent on its Evaluations tab with the unverified badge", async () => {
     mockFetchSequenceForAgent(connectionAgent);
     render(<AgentDetail agentUuid={connectionAgent.uuid} />);
 
     await waitFor(() =>
       expect(screen.getByText("Connect Agent")).toBeInTheDocument(),
     );
-    expect(screen.getByTestId("connection-tab-content")).toBeInTheDocument();
+    // Connection is set up once; past runs are what the reader comes back for,
+    // so the page opens on Evaluations and Connection sits next to Settings.
+    expect(screen.getByTestId("runs-tab-content")).toBeInTheDocument();
     expect(screen.getByText("Verify")).toBeInTheDocument();
     expect(screen.getByText("Connection")).toBeInTheDocument();
+    expect(screen.getByText("Tests")).toBeInTheDocument();
+    expect(screen.getByText("Traces")).toBeInTheDocument();
+    expect(screen.getByText("Settings")).toBeInTheDocument();
     expect(screen.queryByText("Agent")).not.toBeInTheDocument();
+  });
+
+  it("hides Evaluations and opens a connection agent on Tests when nothing has been run", async () => {
+    useAgentHasRunsMock.mockReturnValue({
+      hasRuns: false,
+      markHasRuns: jest.fn(),
+    });
+    mockFetchSequenceForAgent(connectionAgent);
+    render(<AgentDetail agentUuid={connectionAgent.uuid} />);
+
+    await waitFor(() =>
+      expect(screen.getByText("Connect Agent")).toBeInTheDocument(),
+    );
+    expect(screen.queryByText("Evaluations")).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByTestId("tests-tab-content")).toBeInTheDocument(),
+    );
+    expect(screen.queryByTestId("runs-tab-content")).not.toBeInTheDocument();
+  });
+
+  it("hides Evaluations on a build agent when nothing has been run", async () => {
+    useAgentHasRunsMock.mockReturnValue({
+      hasRuns: false,
+      markHasRuns: jest.fn(),
+    });
+    mockFetchSequenceForAgent(buildAgent);
+    render(<AgentDetail agentUuid={buildAgent.uuid} />);
+
+    await waitFor(() =>
+      expect(screen.getByTestId("agent-tab-content")).toBeInTheDocument(),
+    );
+    expect(screen.queryByText("Evaluations")).not.toBeInTheDocument();
+  });
+
+  it("puts Tools right after Connection, before Settings, for a connection agent", async () => {
+    mockFetchSequenceForAgent(connectionAgent);
+    render(<AgentDetail agentUuid={connectionAgent.uuid} />);
+    await waitFor(() =>
+      expect(screen.getByText("Connect Agent")).toBeInTheDocument(),
+    );
+
+    const tabNames = screen
+      .getAllByRole("button")
+      .map((button) => button.textContent?.trim())
+      .filter((label): label is string =>
+        [
+          "Evaluations",
+          "Tests",
+          "Evaluators",
+          "Traces",
+          "Connection",
+          "Tools",
+          "Settings",
+        ].includes(label ?? ""),
+      );
+    expect(tabNames).toEqual([
+      "Evaluations",
+      "Tests",
+      "Evaluators",
+      "Traces",
+      "Connection",
+      "Tools",
+      "Settings",
+    ]);
+  });
+
+  it("puts Evaluations, then Tests, then Evaluators in that order", async () => {
+    mockFetchSequenceForAgent(buildAgent);
+    render(<AgentDetail agentUuid={buildAgent.uuid} />);
+    await waitFor(() =>
+      expect(screen.getByText("Build Agent")).toBeInTheDocument(),
+    );
+
+    const tabNames = screen
+      .getAllByRole("button")
+      .map((button) => button.textContent?.trim())
+      .filter((label): label is string =>
+        [
+          "Agent",
+          "Tools",
+          "Evaluations",
+          "Tests",
+          "Evaluators",
+          "Traces",
+          "Settings",
+        ].includes(label ?? ""),
+      );
+    expect(tabNames).toEqual([
+      "Agent",
+      "Tools",
+      "Evaluations",
+      "Tests",
+      "Evaluators",
+      "Traces",
+      "Settings",
+    ]);
   });
 
   it("switches tabs on click for a build agent", async () => {
@@ -245,17 +409,152 @@ describe("AgentDetail", () => {
 
     await user.click(screen.getByText("Tools"));
     expect(screen.getByTestId("tools-tab-content")).toBeInTheDocument();
+    expectVisibleTab("tools-tab-content", "agent-tab-content");
 
     await user.click(screen.getByText("Tests"));
     expect(screen.getByTestId("tests-tab-content")).toHaveTextContent(
-      "TestsTabContent-agent",
+      "TestsTabContent-agent-conversation",
     );
+    expectVisibleTab("tests-tab-content", "tools-tab-content");
+
+    await user.click(screen.getByText("Traces"));
+    expect(screen.getByTestId("traces-tab-content")).toHaveTextContent(
+      `TracesTabContent-${buildAgent.uuid}`,
+    );
+    expectVisibleTab("traces-tab-content", "tests-tab-content");
 
     await user.click(screen.getByText("Settings"));
     expect(screen.getByTestId("settings-tab-content")).toBeInTheDocument();
+    expectVisibleTab("settings-tab-content", "traces-tab-content");
 
+    // The Agent tab is the one the page opened on, so it has been on the page
+    // the whole time: only the `hidden` class says it is showing again.
     await user.click(screen.getByText("Agent"));
     expect(screen.getByTestId("agent-tab-content")).toBeInTheDocument();
+    expectVisibleTab("agent-tab-content", "settings-tab-content");
+  });
+
+  it("passes the agent's nature down to the Tests and Evaluators tabs", async () => {
+    const generalAgent = {
+      ...buildAgent,
+      uuid: "agent-3",
+      interaction_type: "general",
+    };
+    mockFetchSequenceForAgent(generalAgent);
+    const user = setupUser();
+    render(<AgentDetail agentUuid={generalAgent.uuid} />);
+
+    await waitFor(() =>
+      expect(screen.getByText("Build Agent")).toBeInTheDocument(),
+    );
+
+    await user.click(screen.getByText("Tests"));
+    expect(screen.getByTestId("tests-tab-content")).toHaveTextContent(
+      "TestsTabContent-agent-general",
+    );
+
+    await user.click(screen.getByText("Evaluators"));
+    expect(screen.getByTestId("evaluators-tab-content")).toHaveTextContent(
+      "EvaluatorsTabContent-agent-3-general",
+    );
+  });
+
+  it("defaults the agent's nature to conversation when interaction_type is absent", async () => {
+    mockFetchSequenceForAgent(buildAgent);
+    const user = setupUser();
+    render(<AgentDetail agentUuid={buildAgent.uuid} />);
+
+    await waitFor(() =>
+      expect(screen.getByText("Build Agent")).toBeInTheDocument(),
+    );
+
+    await user.click(screen.getByText("Evaluators"));
+    expect(screen.getByTestId("evaluators-tab-content")).toHaveTextContent(
+      "EvaluatorsTabContent-agent-1-conversation",
+    );
+  });
+
+  it("switches tabs on click for a connection agent", async () => {
+    mockFetchSequenceForAgent(connectionAgent);
+    const user = setupUser();
+    render(<AgentDetail agentUuid={connectionAgent.uuid} />);
+
+    await waitFor(() =>
+      expect(screen.getByText("Connect Agent")).toBeInTheDocument(),
+    );
+
+    await user.click(screen.getByText("Traces"));
+    expect(screen.getByTestId("traces-tab-content")).toHaveTextContent(
+      `TracesTabContent-${connectionAgent.uuid}`,
+    );
+    expectVisibleTab("traces-tab-content", "runs-tab-content");
+
+    await user.click(screen.getByText("Tests"));
+    expect(screen.getByTestId("tests-tab-content")).toHaveTextContent(
+      "TestsTabContent-connection-conversation",
+    );
+    expectVisibleTab("tests-tab-content", "traces-tab-content");
+
+    await user.click(screen.getByText("Connection"));
+    expect(screen.getByTestId("connection-tab-content")).toBeInTheDocument();
+    expectVisibleTab("connection-tab-content", "tests-tab-content");
+  });
+
+  it("remounts the Evaluators tab when the Tests tab attaches a default evaluator", async () => {
+    mockFetchSequenceForAgent(buildAgent);
+    const user = setupUser();
+    render(<AgentDetail agentUuid={buildAgent.uuid} />);
+
+    await waitFor(() =>
+      expect(screen.getByText("Build Agent")).toBeInTheDocument(),
+    );
+
+    // Visit Evaluators first so it is kept mounted (not remounted) on later
+    // tab switches, matching the keep-alive behavior this bug depends on.
+    await user.click(screen.getByText("Evaluators"));
+    const firstMountId = screen
+      .getByTestId("evaluators-tab-content")
+      .getAttribute("data-mount-id");
+
+    await user.click(screen.getByText("Tests"));
+    await user.click(
+      screen.getByRole("button", { name: "AttachDefaultEvaluator" }),
+    );
+
+    await user.click(screen.getByText("Evaluators"));
+    const secondMountId = screen
+      .getByTestId("evaluators-tab-content")
+      .getAttribute("data-mount-id");
+
+    expect(secondMountId).not.toEqual(firstMountId);
+  });
+
+  it("drops the open test and run from the address when leaving the Tests tab", async () => {
+    window.history.replaceState(
+      null,
+      "",
+      "/?tab=tests&testId=test-1&runId=run-7",
+    );
+    mockFetchSequenceForAgent(buildAgent);
+    const user = setupUser();
+    render(<AgentDetail agentUuid={buildAgent.uuid} />);
+
+    await waitFor(() =>
+      expect(screen.getByText("Build Agent")).toBeInTheDocument(),
+    );
+
+    await user.click(screen.getByText("Tools"));
+    const params = new URLSearchParams(window.location.search);
+    expect(params.get("tab")).toBe("tools");
+    expect(params.get("testId")).toBeNull();
+    expect(params.get("runId")).toBeNull();
+
+    // Back on Tests they are simply absent, not restored.
+    await user.click(screen.getByText("Tests"));
+    expect(new URLSearchParams(window.location.search).get("tab")).toBe(
+      "tests",
+    );
+    expect(window.location.search).not.toContain("runId");
   });
 
   it("renders NotFoundState when the fetch hook captures a 403/404", async () => {
@@ -267,8 +566,11 @@ describe("AgentDetail", () => {
     mockFetchSequenceForAgent(buildAgent);
     render(<AgentDetail agentUuid={buildAgent.uuid} />);
 
-    await waitFor(() => expect(screen.getByText("404")).toBeInTheDocument());
-    expect(screen.getByText("Not Found")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        screen.getByText("This page is not available"),
+      ).toBeInTheDocument(),
+    );
   });
 
   it("shows generic error state and retries via window.location.reload on fetch failure", async () => {
@@ -325,7 +627,9 @@ describe("AgentDetail", () => {
       return Promise.resolve(jsonResponse(buildAgent));
     });
     render(<AgentDetail agentUuid={buildAgent.uuid} />);
-    await waitFor(() => expect(signOut).toHaveBeenCalledWith({ callbackUrl: "/login" }));
+    await waitFor(() =>
+      expect(signOut).toHaveBeenCalledWith({ callbackUrl: "/login" }),
+    );
   });
 
   it("surfaces an agent-tools fetch failure without crashing", async () => {
@@ -355,7 +659,9 @@ describe("AgentDetail", () => {
       return Promise.resolve(jsonResponse(buildAgent));
     });
     render(<AgentDetail agentUuid={buildAgent.uuid} />);
-    await waitFor(() => expect(signOut).toHaveBeenCalledWith({ callbackUrl: "/login" }));
+    await waitFor(() =>
+      expect(signOut).toHaveBeenCalledWith({ callbackUrl: "/login" }),
+    );
   });
 
   it("opens the edit-name dialog, saves a new name, and shows the success toast", async () => {
@@ -436,7 +742,9 @@ describe("AgentDetail", () => {
     await clickLastSaveButton(user);
 
     expect(screen.queryByText("Edit Agent Name")).not.toBeInTheDocument();
-    expect((global.fetch as jest.Mock).mock.calls.length).toBe(fetchCallsBefore);
+    expect((global.fetch as jest.Mock).mock.calls.length).toBe(
+      fetchCallsBefore,
+    );
   });
 
   it("shows a name-conflict error inline when renaming hits 409, and clears it on edit", async () => {
@@ -487,7 +795,9 @@ describe("AgentDetail", () => {
       jsonResponse(null, { ok: false, status: 401 }),
     );
     await clickLastSaveButton(user);
-    await waitFor(() => expect(signOut).toHaveBeenCalledWith({ callbackUrl: "/login" }));
+    await waitFor(() =>
+      expect(signOut).toHaveBeenCalledWith({ callbackUrl: "/login" }),
+    );
 
     alertSpy.mockRestore();
   });
@@ -577,7 +887,9 @@ describe("AgentDetail", () => {
       jsonResponse(null, { ok: false, status: 401 }),
     );
     await clickLastSaveButton(user);
-    await waitFor(() => expect(signOut).toHaveBeenCalledWith({ callbackUrl: "/login" }));
+    await waitFor(() =>
+      expect(signOut).toHaveBeenCalledWith({ callbackUrl: "/login" }),
+    );
 
     alertSpy.mockRestore();
   });
@@ -629,9 +941,17 @@ describe("AgentDetail", () => {
   });
 
   it("resolves an unresolved LLM model id from providers once they load", async () => {
-    findModelInProvidersMock.mockReturnValue({ id: "custom/model", name: "Custom Model" });
+    findModelInProvidersMock.mockReturnValue({
+      id: "custom/model",
+      name: "Custom Model",
+    });
     useOpenRouterModelsMock.mockReturnValue({
-      providers: [{ name: "Custom", models: [{ id: "custom/model", name: "Custom Model" }] }],
+      providers: [
+        {
+          name: "Custom",
+          models: [{ id: "custom/model", name: "Custom Model" }],
+        },
+      ],
     });
     mockFetchSequenceForAgent({
       ...buildAgent,
@@ -685,6 +1005,9 @@ describe("AgentDetail", () => {
       expect(screen.getByText("Connect Agent")).toBeInTheDocument(),
     );
 
+    // The page opens on Evaluators now, so reach the Connection tab first.
+    await user.click(screen.getByText("Connection"));
+
     await user.click(screen.getByText("SetBenchmarkProvider"));
     await user.click(screen.getByText("Tests"));
 
@@ -703,11 +1026,16 @@ describe("AgentDetail", () => {
       expect(screen.getByText("Connect Agent")).toBeInTheDocument(),
     );
 
+    // The page opens on Evaluators now, so reach the Connection tab first.
+    await user.click(screen.getByText("Connection"));
+
     await user.click(screen.getByText("SetBenchmarkProvider"));
     await user.click(screen.getByText("Tests"));
     expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
 
-    (global.fetch as jest.Mock).mockResolvedValueOnce(jsonResponse(connectionAgent));
+    (global.fetch as jest.Mock).mockResolvedValueOnce(
+      jsonResponse(connectionAgent),
+    );
     await clickLastSaveButton(user);
 
     await waitFor(() =>
@@ -722,6 +1050,9 @@ describe("AgentDetail", () => {
     await waitFor(() =>
       expect(screen.getByText("Connect Agent")).toBeInTheDocument(),
     );
+
+    // The page opens on Evaluators now, so reach the Connection tab first.
+    await user.click(screen.getByText("Connection"));
 
     await user.click(screen.getByText("SetBenchmarkProvider"));
     await user.click(screen.getByText("Tests"));
@@ -741,7 +1072,12 @@ describe("AgentDetail", () => {
       expect(screen.getByText("Connect Agent")).toBeInTheDocument(),
     );
 
-    (global.fetch as jest.Mock).mockResolvedValue(jsonResponse(connectionAgent));
+    // The page opens on Evaluators now, so reach the Connection tab first.
+    await user.click(screen.getByText("Connection"));
+
+    (global.fetch as jest.Mock).mockResolvedValue(
+      jsonResponse(connectionAgent),
+    );
     await user.type(screen.getByLabelText("agent-url"), "x");
 
     act(() => {
@@ -767,15 +1103,22 @@ describe("AgentDetail", () => {
       expect(screen.getByText("Connect Agent")).toBeInTheDocument(),
     );
 
+    // The page opens on Evaluators now, so reach the Connection tab first.
+    await user.click(screen.getByText("Connection"));
+
     await user.type(screen.getByLabelText("agent-url"), "-changed");
     await user.click(screen.getByText("TriggerVerifySuccess"));
 
     expect(screen.getByText("Save new configuration?")).toBeInTheDocument();
 
-    (global.fetch as jest.Mock).mockResolvedValueOnce(jsonResponse(connectionAgent));
+    (global.fetch as jest.Mock).mockResolvedValueOnce(
+      jsonResponse(connectionAgent),
+    );
     await clickLastSaveButton(user);
     await waitFor(() =>
-      expect(screen.queryByText("Save new configuration?")).not.toBeInTheDocument(),
+      expect(
+        screen.queryByText("Save new configuration?"),
+      ).not.toBeInTheDocument(),
     );
   });
 
@@ -790,12 +1133,17 @@ describe("AgentDetail", () => {
       expect(screen.getByText("Connect Agent")).toBeInTheDocument(),
     );
 
+    // The page opens on Evaluators now, so reach the Connection tab first.
+    await user.click(screen.getByText("Connection"));
+
     await user.type(screen.getByLabelText("agent-url"), "-changed2");
     await user.click(screen.getByText("TriggerVerifySuccess"));
     expect(screen.getByText("Save new configuration?")).toBeInTheDocument();
 
     await user.click(screen.getByText("Not now"));
-    expect(screen.queryByText("Save new configuration?")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Save new configuration?"),
+    ).not.toBeInTheDocument();
   });
 
   it("skips the save-after-verify popup when re-verifying the same identity", async () => {
@@ -809,8 +1157,13 @@ describe("AgentDetail", () => {
       expect(screen.getByText("Connect Agent")).toBeInTheDocument(),
     );
 
+    // The page opens on Evaluators now, so reach the Connection tab first.
+    await user.click(screen.getByText("Connection"));
+
     await user.click(screen.getByText("TriggerVerifySuccess"));
-    expect(screen.queryByText("Save new configuration?")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Save new configuration?"),
+    ).not.toBeInTheDocument();
   });
 
   it("auto-saves the benchmark toggle for a verified connection agent", async () => {
@@ -837,7 +1190,12 @@ describe("AgentDetail", () => {
       expect(screen.getByText("Connect Agent")).toBeInTheDocument(),
     );
 
-    (global.fetch as jest.Mock).mockResolvedValueOnce(jsonResponse(connectionAgent));
+    // The page opens on Evaluators now, so reach the Connection tab first.
+    await user.click(screen.getByText("Connection"));
+
+    (global.fetch as jest.Mock).mockResolvedValueOnce(
+      jsonResponse(connectionAgent),
+    );
     await user.click(screen.getByText("ToggleSupportsBenchmark"));
 
     await waitFor(() => {
@@ -860,13 +1218,179 @@ describe("AgentDetail", () => {
 
     await waitFor(() => {
       const lastCall =
-        onHeaderStateChange.mock.calls[onHeaderStateChange.mock.calls.length - 1][0];
+        onHeaderStateChange.mock.calls[
+          onHeaderStateChange.mock.calls.length - 1
+        ][0];
       expect(lastCall.agentName).toBe("Build Agent");
     });
     const lastCall =
-      onHeaderStateChange.mock.calls[onHeaderStateChange.mock.calls.length - 1][0];
+      onHeaderStateChange.mock.calls[
+        onHeaderStateChange.mock.calls.length - 1
+      ][0];
     expect(lastCall.activeTab).toBe("agent");
     // No inline back-link header rendered when the parent supplies one.
     expect(screen.queryByTitle("Back to agents")).not.toBeInTheDocument();
+  });
+
+  // The header and the dialog both have a button reading "Duplicate"; the
+  // dialog's is the last one added to the page.
+  function clickHeaderDuplicate(user: ReturnType<typeof setupUser>) {
+    return user.click(screen.getAllByRole("button", { name: "Duplicate" })[0]);
+  }
+  function clickConfirmDuplicate(user: ReturnType<typeof setupUser>) {
+    const buttons = screen.getAllByRole("button", { name: "Duplicate" });
+    return user.click(buttons[buttons.length - 1]);
+  }
+
+  // Duplicating saves what is on screen first, so both calls need answering.
+  function mockSaveThenDuplicate(duplicateResponse: Response) {
+    (global.fetch as jest.Mock).mockImplementation((url: string, init: any) => {
+      if (String(url).endsWith("/duplicate")) {
+        return Promise.resolve(duplicateResponse);
+      }
+      if (init?.method === "PUT") {
+        return Promise.resolve(jsonResponse(buildAgent));
+      }
+      return Promise.resolve(jsonResponse([]));
+    });
+  }
+
+  it("saves the on-screen changes, duplicates the agent, and opens the copy", async () => {
+    mockFetchSequenceForAgent(buildAgent);
+    const user = setupUser();
+    render(<AgentDetail agentUuid={buildAgent.uuid} />);
+    await waitFor(() =>
+      expect(screen.getByText("Build Agent")).toBeInTheDocument(),
+    );
+
+    await clickHeaderDuplicate(user);
+    expect(screen.getByDisplayValue("Copy of Build Agent")).toBeInTheDocument();
+
+    mockSaveThenDuplicate(jsonResponse({ uuid: "dup-uuid" }));
+    await clickConfirmDuplicate(user);
+
+    await waitFor(() =>
+      expect(pushMock).toHaveBeenCalledWith("/agents/dup-uuid"),
+    );
+    const calls = (global.fetch as jest.Mock).mock.calls;
+    // The save goes out before the copy is asked for.
+    const saveIndex = calls.findIndex((c: any[]) => c[1]?.method === "PUT");
+    const duplicateIndex = calls.findIndex((c: any[]) =>
+      String(c[0]).endsWith("/duplicate"),
+    );
+    expect(saveIndex).toBeGreaterThanOrEqual(0);
+    expect(saveIndex).toBeLessThan(duplicateIndex);
+    expect(JSON.parse(calls[duplicateIndex][1].body)).toEqual({
+      name: "Copy of Build Agent",
+    });
+  });
+
+  it("does not duplicate when saving the on-screen changes fails", async () => {
+    mockFetchSequenceForAgent(buildAgent);
+    const user = setupUser();
+    render(<AgentDetail agentUuid={buildAgent.uuid} />);
+    await waitFor(() =>
+      expect(screen.getByText("Build Agent")).toBeInTheDocument(),
+    );
+
+    await clickHeaderDuplicate(user);
+    (global.fetch as jest.Mock).mockImplementation((url: string, init: any) => {
+      if (init?.method === "PUT") {
+        return Promise.resolve(jsonResponse(null, { ok: false, status: 500 }));
+      }
+      return Promise.resolve(jsonResponse([]));
+    });
+    await clickConfirmDuplicate(user);
+
+    await waitFor(() =>
+      expect(
+        screen.getByText(
+          "Your latest changes could not be saved, so the copy was not created. Try again.",
+        ),
+      ).toBeInTheDocument(),
+    );
+    expect(
+      (global.fetch as jest.Mock).mock.calls.some((c: any[]) =>
+        String(c[0]).endsWith("/duplicate"),
+      ),
+    ).toBe(false);
+    expect(pushMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps the duplicate dialog open when the name is already taken", async () => {
+    mockFetchSequenceForAgent(buildAgent);
+    const user = setupUser();
+    render(<AgentDetail agentUuid={buildAgent.uuid} />);
+    await waitFor(() =>
+      expect(screen.getByText("Build Agent")).toBeInTheDocument(),
+    );
+
+    await clickHeaderDuplicate(user);
+    mockSaveThenDuplicate(
+      jsonResponse(
+        { detail: "Agent name already exists" },
+        {
+          ok: false,
+          status: 409,
+        },
+      ),
+    );
+    await clickConfirmDuplicate(user);
+
+    await waitFor(() =>
+      expect(screen.getByText("Agent name already exists")).toBeInTheDocument(),
+    );
+    expect(pushMock).not.toHaveBeenCalled();
+
+    // Editing the name clears the conflict message.
+    await user.type(screen.getByDisplayValue("Copy of Build Agent"), "2");
+    expect(
+      screen.queryByText("Agent name already exists"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByDisplayValue("Copy of Build Agent2"),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("AgentDetail — turning benchmarking on from the Tests tab", () => {
+  it("saves the picked provider and shows it on the Connection tab", async () => {
+    mockFetchSequenceForAgent({
+      ...connectionAgent,
+      config: {
+        ...connectionAgent.config,
+        connection_verified: true,
+        supports_benchmark: false,
+      },
+    });
+    const user = setupUser();
+    render(<AgentDetail agentUuid={connectionAgent.uuid} />);
+    await waitFor(() =>
+      expect(screen.getByText("Connect Agent")).toBeInTheDocument(),
+    );
+
+    await user.click(screen.getByText("Tests"));
+    (global.fetch as jest.Mock).mockResolvedValueOnce(
+      jsonResponse(connectionAgent),
+    );
+    await user.click(screen.getByText("EnableBenchmarkFromTests"));
+
+    await waitFor(() => {
+      const put = (global.fetch as jest.Mock).mock.calls.find(
+        (c: any[]) => c[1]?.method === "PUT",
+      );
+      expect(put).toBeTruthy();
+      const body = JSON.parse(put![1].body);
+      expect(body.config.supports_benchmark).toBe(true);
+      expect(body.config.benchmark_provider).toBe("google");
+    });
+
+    await user.click(screen.getByText("Connection"));
+    expect(
+      screen.getByTestId("connection-supports-benchmark"),
+    ).toHaveTextContent("true");
+    expect(
+      screen.getByTestId("connection-benchmark-provider"),
+    ).toHaveTextContent("google");
   });
 });

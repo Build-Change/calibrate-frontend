@@ -20,7 +20,7 @@ test.describe("Login page", () => {
 
   test("renders the sign-in form", async ({ page }) => {
     await expect(
-      page.getByRole("heading", { name: "Welcome back" }),
+      page.getByRole("heading", { name: "Welcome back", exact: true }),
     ).toBeVisible();
     await expect(page.getByLabel("Email")).toBeVisible();
     await expect(page.getByLabel("Password")).toBeVisible();
@@ -51,6 +51,17 @@ test.describe("Login page", () => {
       page.getByText("Password must be at least 6 characters"),
     ).toBeVisible();
     // Stayed on /login — no navigation happened.
+    await expect(page).toHaveURL(/\/login$/);
+  });
+
+  test("shows a message when Google sign-in fails, and clears the error from the URL", async ({
+    page,
+  }) => {
+    await page.goto("/login?error=Configuration");
+
+    await expect(
+      page.getByText("Sign in with Google did not complete. Please try again."),
+    ).toBeVisible();
     await expect(page).toHaveURL(/\/login$/);
   });
 });

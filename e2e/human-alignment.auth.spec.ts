@@ -7,7 +7,7 @@
 // navigation is followed by waitForOrgReady. Import from ./fixtures for E2E
 // coverage. Run with `npm run test:e2e:integration` (needs a backend).
 import { test, expect } from "./fixtures";
-import { waitForOrgReady } from "./helpers";
+import { waitForOrgReady, workspacePath } from "./helpers";
 
 test.describe("Human alignment page (authenticated, real backend)", () => {
   test("creates a labelling task via the dialog, then deletes it", async ({
@@ -20,7 +20,7 @@ test.describe("Human alignment page (authenticated, real backend)", () => {
     await page.goto("/human-alignment?tab=tasks");
     await waitForOrgReady(page);
     await expect(
-      page.getByRole("heading", { name: "Human alignment" }),
+      page.getByRole("heading", { name: "Human alignment", exact: true }),
     ).toBeVisible({ timeout: 20000 });
 
     // Open the create dialog. The header button is always present; on an empty
@@ -33,17 +33,22 @@ test.describe("Human alignment page (authenticated, real backend)", () => {
 
     const dialog = page.locator(".fixed.inset-0.z-50");
     await expect(
-      dialog.getByRole("heading", { name: "Create labelling task" }),
+      dialog.getByRole("heading", {
+        name: "Create labelling task",
+        exact: true,
+      }),
     ).toBeVisible({ timeout: 20000 });
 
     // Step 1 — Details. Only Name is required (placeholder uses an em dash, so
     // match a substring). Then advance.
-    await dialog.getByPlaceholder("Copilot review").fill(name);
+    await dialog.getByPlaceholder("Maternal health helpline").fill(name);
     await dialog.getByRole("button", { name: "Next", exact: true }).click();
 
-    // Step 2 — Type. Pick "LLM reply" (llm); its accessible name won't collide
-    // with "LLM output". Then advance.
-    await dialog.getByRole("button", { name: "LLM reply" }).click();
+    // Step 2 — Type. The step asks one question at a time, so a reply in a
+    // conversation is three answers rather than one card.
+    await dialog.getByText("Text", { exact: true }).click();
+    await dialog.getByText("Conversation", { exact: true }).click();
+    await dialog.getByText("A single reply", { exact: true }).click();
     await dialog.getByRole("button", { name: "Next", exact: true }).click();
 
     // Step 3 — Evaluators. The dialog fetches /evaluators?include_defaults=true
@@ -55,9 +60,12 @@ test.describe("Human alignment page (authenticated, real backend)", () => {
     await dialog.getByRole("button", { name: "Create task" }).click();
 
     // On success onCreated() navigates to the new task's detail route.
-    await expect(page).toHaveURL(/\/human-alignment\/tasks\/[0-9a-f-]+/, {
-      timeout: 20000,
-    });
+    await expect(page).toHaveURL(
+      workspacePath(/\/human-alignment\/tasks\/[0-9a-f-]+/),
+      {
+        timeout: 20000,
+      },
+    );
 
     // Back to the Tasks list to verify + delete. The row exposes a titled
     // delete button (aria-label `Delete <name>`) in both desktop and mobile
@@ -74,7 +82,7 @@ test.describe("Human alignment page (authenticated, real backend)", () => {
     // Confirm in the shared DeleteConfirmationDialog (title → heading,
     // confirmText → button).
     await expect(
-      page.getByRole("heading", { name: "Delete labelling task" }),
+      page.getByRole("heading", { name: "Delete labelling task", exact: true }),
     ).toBeVisible({ timeout: 15000 });
     await page.getByRole("button", { name: "Delete", exact: true }).click();
 
@@ -91,13 +99,18 @@ test.describe("Human alignment page (authenticated, real backend)", () => {
     await page.goto("/human-alignment?tab=annotators");
     await waitForOrgReady(page);
     await expect(
-      page.getByRole("heading", { name: "Human alignment" }),
+      page.getByRole("heading", { name: "Human alignment", exact: true }),
     ).toBeVisible({ timeout: 20000 });
 
-    // Add annotator via the inline form (input placeholder "Annotator name" +
-    // "Add" submit button).
+    // Add annotator: the header button opens a dialog with the name field.
+    await page
+      .getByRole("button", { name: "Add annotator", exact: true })
+      .click();
     await page.getByPlaceholder("Annotator name").fill(name);
-    await page.getByRole("button", { name: "Add", exact: true }).click();
+    await page
+      .getByRole("button", { name: "Add annotator", exact: true })
+      .last()
+      .click();
 
     // The new annotator appears in the list; its per-row rename button carries
     // the name in its aria-label (desktop + mobile, so scope to first).
@@ -123,7 +136,7 @@ test.describe("Human alignment page (authenticated, real backend)", () => {
     // Confirm removal (title "Remove annotator" → heading, confirmText
     // "Remove" → button).
     await expect(
-      page.getByRole("heading", { name: "Remove annotator" }),
+      page.getByRole("heading", { name: "Remove annotator", exact: true }),
     ).toBeVisible({ timeout: 15000 });
     await page.getByRole("button", { name: "Remove", exact: true }).click();
 

@@ -3,7 +3,20 @@ import { reportError } from "@/lib/reportError";
 
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { signOut } from "next-auth/react";
-import { useAccessToken, useMaxRowsPerEval, useDialogUrlParam } from "@/hooks";
+import { toast } from "sonner";
+import {
+  useAccessToken,
+  useAgentTests,
+  useDialogUrlParam,
+  usePageSize,
+} from "@/hooks";
+import { fetchAgentTestsPage, fetchAllAgentTests } from "@/lib/agentTestsApi";
+import { overEvalLimit } from "@/lib/evalLimit";
+import { ConfirmDialog, ServerPaginatedListBar } from "@/components/ui";
+import {
+  SearchModeInput,
+  type SearchMode,
+} from "@/components/ui/SearchModeInput";
 import { getDefaultHeaders, unwrapList } from "@/lib/api";
 import { buildTestToRun } from "@/lib/testRun";
 import { startTestRunOrNotify } from "@/lib/testRunApi";
@@ -12,16 +25,12 @@ import { DeleteConfirmationDialog } from "@/components/DeleteConfirmationDialog"
 import { TestRunnerDialog } from "@/components/TestRunnerDialog";
 import { VerifyConnectionDialog } from "@/components/VerifyConnectionDialog";
 import { BenchmarkDialog } from "@/components/BenchmarkDialog";
-import { BenchmarkResultsDialog } from "@/components/BenchmarkResultsDialog";
 import {
   BenchmarkRerunDialog,
   useBenchmarkRerun,
 } from "@/components/BenchmarkRerunDialog";
-import {
-  makeOptimisticTestRun,
-  makeOptimisticBenchmarkRun,
-} from "@/lib/optimisticRuns";
 import { CompareModelsButton } from "@/components/agent-tabs/CompareModelsButton";
+import { EnableBenchmarkDialog } from "@/components/agent-tabs/EnableBenchmarkDialog";
 import { SpinnerIcon } from "@/components/icons";
 import {
   AddTestDialog,
@@ -33,34 +42,24 @@ import {
 import { BulkUploadTestsModal } from "@/components/BulkUploadTestsModal";
 import type { InputFieldType } from "@/components/CustomFieldsEditor";
 import { AgentDefaultsPromptDialog } from "@/components/agent-tabs/AgentDefaultsPromptDialog";
-import { POLLING_INTERVAL_MS } from "@/constants/polling";
-import { showLimitToast } from "@/constants/limits";
-import { testTypeLabel, getUnitTestBreakdown } from "@/lib/testTypes";
+import { useAgentDefaultsPrompt } from "@/hooks/useAgentDefaultsPrompt";
+import { testTypeLabel } from "@/lib/testTypes";
 import {
   TestTypeFilter,
+  matchesTestTypeFilter,
   type TestTypeFilterValue,
 } from "@/components/TestTypeFilter";
-import {
-  SearchModeInput,
-  matchesSearchMode,
-  type SearchMode,
-} from "@/components/ui/SearchModeInput";
 import {
   readBulkNameConflictMessage,
   readNameConflictMessage,
 } from "@/lib/parseBackendError";
-import {
-  type EvaluatorData,
-  fetchAgentEvaluators,
-  addEvaluatorsToAgent,
-  fetchAllEvaluators,
-} from "@/lib/evaluatorApi";
+import { type EvaluatorData, fetchAgentEvaluators } from "@/lib/evaluatorApi";
 
 type TestData = {
   uuid: string;
   name: string;
   description: string;
-  type: "response" | "tool_call" | "conversation";
+  type: "response" | "tool_call" | "conversation" | "general";
   config: Record<string, any>;
   created_at: string;
   updated_at: string;
@@ -79,94 +78,6 @@ type TestDetail = TestData & {
     variable_values?: Record<string, string> | null;
   }> | null;
 };
-
-type TestRunResult = {
-  name?: string; // Test name (used in in-progress responses)
-  passed: boolean | null; // null means test is still running
-  status?: string; // "passed" | "failed" | ... when present
-  error?: string | null; // set when the test errored out before evaluating
-  output?: Record<string, any> | null;
-  test_case?: {
-    name?: string;
-    history?: { role: string; content: string }[];
-    evaluation?: Record<string, any>;
-  } | null;
-};
-
-type TestRun = {
-  uuid: string;
-  name: string;
-  status: string;
-  type: "llm-unit-test" | "llm-benchmark";
-  updated_at: string;
-  total_tests: number | null;
-  passed: number | null;
-  failed: number | null;
-  results?: TestRunResult[] | null;
-  model_results?: { model: string }[] | null;
-};
-
-// Helper function to get display name for a test run
-function getTestRunDisplayName(run: TestRun): string {
-  if (run.type === "llm-benchmark") {
-    const modelCount = run.model_results?.length ?? 0;
-    return `${modelCount} model${modelCount !== 1 ? "s" : ""}`;
-  }
-
-  // For llm-unit-test: always show the test count ("1 test" / "N tests"),
-  // including single-test runs (previously these showed the test name).
-  const totalTests = run.total_tests ?? run.results?.length ?? 0;
-  return `${totalTests} test${totalTests !== 1 ? "s" : ""}`;
-}
-
-// Helper function to format relative time (short format)
-function formatRelativeTime(dateString: string): string {
-  // Handle both formats:
-  // - Backend format: "2026-01-18 09:30:00" (UTC without timezone indicator)
-  // - ISO format: "2026-01-18T09:30:00.000Z" (from new Date().toISOString())
-  let date: Date;
-  if (dateString.endsWith("Z") || dateString.includes("+")) {
-    // Already has timezone indicator, parse directly
-    date = new Date(dateString);
-  } else {
-    // Backend format: replace space with T and append Z
-    date = new Date(dateString.replace(" ", "T") + "Z");
-  }
-  const now = new Date();
-  const diffInSeconds = Math.floor((now.getTime() - date.getTime()) / 1000);
-
-  if (diffInSeconds < 60) {
-    return "now";
-  }
-
-  const diffInMinutes = Math.floor(diffInSeconds / 60);
-  if (diffInMinutes < 60) {
-    return `${diffInMinutes} min ago`;
-  }
-
-  const diffInHours = Math.floor(diffInMinutes / 60);
-  if (diffInHours < 24) {
-    return `${diffInHours}h ago`;
-  }
-
-  const diffInDays = Math.floor(diffInHours / 24);
-  if (diffInDays < 7) {
-    return diffInDays === 1 ? "yesterday" : `${diffInDays}d ago`;
-  }
-
-  const diffInWeeks = Math.floor(diffInDays / 7);
-  if (diffInWeeks < 4) {
-    return `${diffInWeeks}w ago`;
-  }
-
-  const diffInMonths = Math.floor(diffInDays / 30);
-  if (diffInMonths < 12) {
-    return `${diffInMonths}m ago`;
-  }
-
-  const diffInYears = Math.floor(diffInDays / 365);
-  return `${diffInYears}y ago`;
-}
 
 /**
  * Square check indicator shared by every test checkbox — the attach-existing
@@ -212,6 +123,10 @@ function TestCheckbox({
 
 type TestsTabContentProps = {
   agentUuid: string;
+  // Whether this tab is the one showing. Only the tab on screen acts on
+  // `?runId=`, so a run opened here and a run opened on the Evaluations tab
+  // can never open two windows for the same run at once.
+  isActive?: boolean;
   agentName?: string;
   agentType?: "agent" | "connection";
   connectionVerified?: boolean;
@@ -231,10 +146,41 @@ type TestsTabContentProps = {
   onConnectionVerified?: () => void;
   // Called when the user opts to fix the connection; parent switches to the Connection tab.
   onGoToConnectionSettings?: () => void;
+  // Called when someone turns benchmarking on from here by picking a provider.
+  // The parent saves it onto the agent's connection settings. When it is not
+  // given, Compare models stays disabled for an agent with benchmarking off.
+  onEnableBenchmark?: (provider: string) => void | Promise<void>;
+  // Called the moment a run or benchmark is created here. The runs list lives
+  // in the Evaluations tab, so the parent uses this to have that tab pick the
+  // new one up rather than showing a stale list.
+  onRunStarted?: () => void;
+  // Called when the run window is closed here. The parent takes the reader to
+  // the Evaluations tab, where the run they just watched is listed.
+  onRunWindowClosed?: () => void;
+  // Called after the agent defaults prompt attaches an evaluator here. The
+  // Evaluators tab loads its list once, so the parent uses this to have that
+  // tab pick the newly attached evaluator up rather than showing a stale list.
+  onAgentDefaultsAttached?: () => void;
+  // Whether the agent under test is a conversation agent or a general one.
+  // Forwarded to AddTestDialog / BulkUploadTestsModal to shape their evaluator
+  // options; both default to "conversation" when unset.
+  agentNature?: "conversation" | "general";
 };
+
+// Attaching a test that already exists is hidden for now: new tests come from
+// Create test and Bulk upload. Flip this to true to bring the control back.
+const SHOW_ADD_EXISTING_TEST = false;
+
+// Which test types carry their own evaluators. "response" and "conversation"
+// are a conversation agent's; "general" is a general agent's single
+// input/output test. Only "tool_call" is judged by its tool calls instead.
+// One place, so the create and update paths cannot drift apart.
+const carriesEvaluators = (type: string) =>
+  type === "response" || type === "conversation" || type === "general";
 
 export function TestsTabContent({
   agentUuid,
+  isActive = true,
   agentName = "Agent",
   agentType,
   connectionVerified,
@@ -245,9 +191,13 @@ export function TestsTabContent({
   agentDefaultInputTypes,
   onConnectionVerified,
   onGoToConnectionSettings,
+  onEnableBenchmark,
+  onRunStarted,
+  onRunWindowClosed,
+  onAgentDefaultsAttached,
+  agentNature,
 }: TestsTabContentProps) {
   const backendAccessToken = useAccessToken();
-  const maxRowsPerEval = useMaxRowsPerEval();
   // Evaluators currently attached to this agent — used to seed a new test's
   // evaluators and to detect which of a saved test's evaluators are "new" to
   // the agent (so we can offer to add them to the agent's defaults).
@@ -258,17 +208,74 @@ export function TestsTabContent({
   // Post-save prompt: evaluators referenced by the just-saved test that aren't
   // yet attached to the agent. Shown on top of the still-open AddTestDialog
   // so the user can dismiss the prompt and continue reviewing the test.
-  const [agentDefaultsPrompt, setAgentDefaultsPrompt] = useState<
-    { uuid: string; name: string }[] | null
-  >(null);
-  const [agentDefaultsError, setAgentDefaultsError] = useState<string | null>(
-    null,
-  );
-  const [isAttachingDefaults, setIsAttachingDefaults] = useState(false);
-  // Agent tests state (tests attached to the agent)
-  const [agentTests, setAgentTests] = useState<TestData[]>([]);
-  const [agentTestsLoading, setAgentTestsLoading] = useState(true);
-  const [agentTestsError, setAgentTestsError] = useState<string | null>(null);
+  const agentDefaults = useAgentDefaultsPrompt({
+    agentUuid,
+    accessToken: backendAccessToken,
+    onEvaluatorsRefreshed: setAgentEvaluators,
+    onAttached: async () => {
+      await loadAgentEvaluators();
+      onAgentDefaultsAttached?.();
+    },
+    // The test is already saved when the prompt shows, so answering it either
+    // way is the point at which the test dialog behind it can close.
+    onSettled: () => closeTestDialogAfterSave(),
+  });
+  // The agent's tests, one page at a time. The backend does the paging and
+  // the name search, so the count and the pages cover every matching test and
+  // not just the ones on screen.
+  const [pageSize, setPageSize] = usePageSize();
+  // The search runs on the backend, so wait for a pause in typing before
+  // asking for a new page.
+  const [testsSearchQuery, setTestsSearchQuery] = useState("");
+  const [testsSearchMode, setTestsSearchMode] =
+    useState<SearchMode>("contains");
+  // Which kind of test to list. The backend filters before it cuts the page,
+  // so the count and the pages cover every test of that kind.
+  const [typeFilter, setTypeFilter] = useState<TestTypeFilterValue>("all");
+  const [testsSearch, setTestsSearch] = useState("");
+  useEffect(() => {
+    const handle = window.setTimeout(
+      () => setTestsSearch(testsSearchQuery),
+      300,
+    );
+    return () => window.clearTimeout(handle);
+  }, [testsSearchQuery]);
+  const {
+    items: agentTests,
+    total: agentTestsTotal,
+    loadedQ: loadedTestsSearch,
+    offset: testsOffset,
+    isLoading: agentTestsLoading,
+    error: agentTestsError,
+    refetch: fetchAgentTests,
+    goToFirstPage: showFirstTestsPage,
+    handleRemoved: handleTestsRemoved,
+    hasPrev: hasPrevTestsPage,
+    hasNext: hasNextTestsPage,
+    prevPage: prevTestsPage,
+    nextPage: nextTestsPage,
+  } = useAgentTests({
+    agentUuid,
+    accessToken: backendAccessToken,
+    pageSize,
+    q: testsSearch,
+    qMode: testsSearchMode,
+    type: typeFilter,
+  });
+
+  // How many tests this agent has in all. `agentTestsTotal` counts only the
+  // ones matching the search and the type, so it cannot answer "does this
+  // agent have any tests" or "how many would Run all run": both of those are
+  // about every linked test. The last count taken with nothing filtered is
+  // that number, so it is remembered while a filter is on.
+  const isFiltered = typeFilter !== "all" || testsSearch.trim() !== "";
+  const linkedTestsTotalRef = useRef(0);
+  if (!isFiltered && !agentTestsLoading) {
+    linkedTestsTotalRef.current = agentTestsTotal;
+  }
+  const linkedTestsTotal = isFiltered
+    ? linkedTestsTotalRef.current
+    : agentTestsTotal;
 
   // All available tests state
   const [allTests, setAllTests] = useState<TestData[]>([]);
@@ -301,13 +308,6 @@ export function TestsTabContent({
     Set<string>
   >(new Set());
   const [isAddingTests, setIsAddingTests] = useState(false);
-  const [testsSearchQuery, setTestsSearchQuery] = useState("");
-  const [testsSearchMode, setTestsSearchMode] =
-    useState<SearchMode>("contains");
-  // Filter the agent's tests by test type. "all" shows both kinds; "response"
-  // is Next Reply, "tool_call" is Tool Call. The "select all" checkbox keys
-  // off `filteredAgentTests`, so this filter also narrows what gets selected.
-  const [typeFilter, setTypeFilter] = useState<TestTypeFilterValue>("all");
   const dropdownRef = useRef<HTMLDivElement>(null);
 
   // Create-test dialog state (single test created in-place from the agent
@@ -362,17 +362,33 @@ export function TestsTabContent({
   const [testToDelete, setTestToDelete] = useState<TestData | null>(null);
   const [testsToDeleteBulk, setTestsToDeleteBulk] = useState<string[]>([]);
   const [isDeleting, setIsDeleting] = useState(false);
-  /**
-   * "remove": detach test from this agent only (DELETE /agent-tests).
-   * "permanent": delete the test record itself (DELETE /tests/{uuid}); affects all agents.
-   */
-  const [deleteMode, setDeleteMode] = useState<"remove" | "permanent">(
-    "remove",
-  );
+  // Shown inside the confirmation window when the delete itself fails, so the
+  // reader is not left looking at an unchanged window.
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   // Test runner dialog state. The dialog is purely a viewer: it is open when
   // we hold the id of a run that was already created here.
+  //
+  // The run is named in the address as `?runId=<uuid>`, so a reload reopens
+  // the same run and the link can be shared. The Evaluations tab names its own
+  // open run the same way; only the tab on screen acts on the param, so a run
+  // opened here never opens a second, hidden window there.
   const [openTestRunId, setOpenTestRunId] = useState<string | null>(null);
+  const { setParam: setRunIdParam } = useDialogUrlParam({
+    param: "runId",
+    enabled: isActive,
+    onOpen: (uuid) => setOpenTestRunId(uuid),
+    onClose: () => setOpenTestRunId(null),
+  });
+  const openTestRun = (uuid: string) => {
+    setOpenTestRunId(uuid);
+    setRunIdParam(uuid);
+  };
+  const closeTestRun = () => {
+    setOpenTestRunId(null);
+    setRunIdParam(null);
+    onRunWindowClosed?.();
+  };
   // Key of the run control whose "create run" call is in flight ("all",
   // "bulk", or a test uuid). Non-null disables every run control.
   const [startingRun, setStartingRun] = useState<string | null>(null);
@@ -385,105 +401,30 @@ export function TestsTabContent({
   } | null>(null);
 
   // Benchmark dialog state
+  const [runAllConfirmOpen, setRunAllConfirmOpen] = useState(false);
   const [benchmarkDialogOpen, setBenchmarkDialogOpen] = useState(false);
-  // When set, the benchmark dialog is scoped to this subset of tests (the
-  // "Compare" bulk action on selected rows). null → compare all linked tests
-  // (the header "Compare models" button).
-  const [benchmarkTestSubset, setBenchmarkTestSubset] = useState<
-    TestData[] | null
-  >(null);
+  // The tests the benchmark dialog compares the models on: the ticked rows
+  // for the "Compare" bulk action, and nothing for the header's "Compare
+  // models", which means every test linked to the agent. The backend runs
+  // them all when it is sent no test ids, so comparing every test never needs
+  // the list itself.
+  const [benchmarkTests, setBenchmarkTests] = useState<TestData[]>([]);
 
   const isConnectionUnverified =
     agentType === "connection" && connectionVerified === false;
   const isBenchmarkDisabled =
     agentType === "connection" && supportsBenchmark !== true;
-
-  // Past test runs state
-  const [pastRuns, setPastRuns] = useState<TestRun[]>([]);
-  const [pastRunsLoading, setPastRunsLoading] = useState(true);
-
-  // Viewing past run state
-  const [selectedPastRun, setSelectedPastRun] = useState<TestRun | null>(null);
-  const [viewingBenchmarkResults, setViewingBenchmarkResults] = useState(false);
+  // Benchmarking is off, but it can be turned on from here: Compare models
+  // stays clickable and asks for the provider first instead of sending the
+  // reader to the Connection tab.
+  const canEnableBenchmarkHere = isBenchmarkDisabled && !!onEnableBenchmark;
+  // Set when Compare models was clicked with benchmarking off: holds the tests
+  // to compare so they survive the provider question.
+  const [enableBenchmarkOpen, setEnableBenchmarkOpen] = useState(false);
 
   // Direct benchmark rerun: starts a fresh benchmark (no picker) with the same
   // models + test subset as a completed run and shows it live.
   const benchmarkRerun = useBenchmarkRerun();
-
-  // Track polling intervals for pending runs
-  const pendingRunsPollingRef = useRef<NodeJS.Timeout | null>(null);
-
-  // Refs to track current viewing state for use in polling callbacks
-  const openTestRunIdRef = useRef<string | null>(null);
-  const viewingBenchmarkResultsRef = useRef(false);
-  const selectedPastRunRef = useRef<TestRun | null>(null);
-  const pastRunsRef = useRef<TestRun[]>([]);
-
-  // Keep refs in sync with state
-  useEffect(() => {
-    openTestRunIdRef.current = openTestRunId;
-  }, [openTestRunId]);
-
-  useEffect(() => {
-    viewingBenchmarkResultsRef.current = viewingBenchmarkResults;
-  }, [viewingBenchmarkResults]);
-
-  useEffect(() => {
-    selectedPastRunRef.current = selectedPastRun;
-  }, [selectedPastRun]);
-
-  useEffect(() => {
-    pastRunsRef.current = pastRuns;
-  }, [pastRuns]);
-
-  // Fetch tests attached to this agent. Exposed as a callback so the
-  // create/bulk-upload flows below can refresh the list after the bulk API
-  // auto-attaches new tests to this agent.
-  const fetchAgentTests = useCallback(async () => {
-    if (!backendAccessToken) return;
-
-    try {
-      setAgentTestsLoading(true);
-      setAgentTestsError(null);
-      const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL;
-      if (!backendUrl) {
-        throw new Error("BACKEND_URL environment variable is not set");
-      }
-
-      const response = await fetch(
-        `${backendUrl}/agent-tests/agent/${agentUuid}/tests`,
-        {
-          method: "GET",
-          headers: getDefaultHeaders(backendAccessToken),
-        },
-      );
-
-      if (response.status === 401) {
-        await signOut({ callbackUrl: "/login" });
-        return;
-      }
-
-      if (!response.ok) {
-        throw new Error("Failed to fetch agent tests");
-      }
-
-      const data = await response.json();
-      setAgentTests(unwrapList<TestData>(data));
-    } catch (err) {
-      reportError("Error fetching agent tests:", err);
-      setAgentTestsError(
-        err instanceof Error ? err.message : "Failed to load agent tests",
-      );
-    } finally {
-      setAgentTestsLoading(false);
-    }
-  }, [agentUuid, backendAccessToken]);
-
-  useEffect(() => {
-    if (agentUuid && backendAccessToken) {
-      fetchAgentTests();
-    }
-  }, [agentUuid, backendAccessToken, fetchAgentTests]);
 
   // Load the agent's attached evaluators (best-effort; failure just means new
   // tests fall back to the default seed and the post-save prompt is skipped).
@@ -509,40 +450,14 @@ export function TestsTabContent({
   // aren't yet attached to the agent, so the user can add them to the agent's
   // defaults. Never removes evaluators (deletions on a test are ignored here).
   // Returns true when the prompt is shown (caller should keep AddTestDialog open).
-  const maybePromptAgentDefaults = async (
+  const maybePromptAgentDefaults = (
     evaluators: EvaluatorRefPayload[],
-  ): Promise<boolean> => {
-    if (!backendAccessToken || evaluators.length === 0) return false;
-    let attached = new Set(agentEvaluators.map((e) => e.uuid));
-    try {
-      const fresh = await fetchAgentEvaluators(agentUuid, backendAccessToken);
-      attached = new Set(fresh.map((e) => e.uuid));
-      setAgentEvaluators(fresh);
-    } catch {
-      // Fall back to the cached list when the refresh fails.
-    }
-    const newUuids = Array.from(
-      new Set(evaluators.map((e) => e.evaluator_uuid)),
-    ).filter((uuid) => !attached.has(uuid));
-    if (newUuids.length === 0) return false;
-    // Resolve names from a fresh library fetch so inline-created evaluators
-    // (not in our cached agent list) still show a friendly label.
-    let library: EvaluatorData[] = [];
-    try {
-      library = await fetchAllEvaluators(backendAccessToken);
-    } catch {
-      // Names are best-effort; fall back to a generic label below.
-    }
-    const nameByUuid = new Map(library.map((e) => [e.uuid, e.name]));
-    setAgentDefaultsPrompt(
-      newUuids.map((uuid) => ({
-        uuid,
-        name: nameByUuid.get(uuid) ?? "Evaluator",
-      })),
+  ): Promise<boolean> =>
+    agentDefaults.promptFor(
+      evaluators.map((e) => e.evaluator_uuid),
+      // The cached list keeps the offer alive when the fresh read fails.
+      { fallbackAttached: new Set(agentEvaluators.map((e) => e.uuid)) },
     );
-    setAgentDefaultsError(null);
-    return true;
-  };
 
   // Fetch the user's full /tests library. Triggered from two places: when
   // the attach-existing dropdown opens, and when the agent's tests list
@@ -593,6 +508,27 @@ export function TestsTabContent({
     }
   }, [showTestDropdown, backendAccessToken, fetchAllTests]);
 
+  // Every test already linked to this agent, for the attach-existing list to
+  // leave out. Fetched when that list opens, since the table itself only ever
+  // holds one page.
+  const [linkedTestUuids, setLinkedTestUuids] = useState<string[]>([]);
+  useEffect(() => {
+    if (!showTestDropdown || !backendAccessToken) return;
+    let cancelled = false;
+    fetchAllAgentTests(backendAccessToken, agentUuid)
+      .then((tests) => {
+        if (!cancelled) setLinkedTestUuids(tests.map((t) => t.uuid));
+      })
+      .catch((err) => {
+        // Worst case the list offers a test that is already linked; adding it
+        // again is a no-op on the backend.
+        reportError("Error fetching linked tests:", err);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [showTestDropdown, backendAccessToken, agentUuid]);
+
   // (2) Fetch when the agent's tests list is known to be empty, so the
   // empty state can decide whether to show the Add-test button. Gated
   // on `allTestsAttempted` so a failure doesn't trigger a tight retry
@@ -600,7 +536,7 @@ export function TestsTabContent({
   useEffect(() => {
     if (
       !agentTestsLoading &&
-      agentTests.length === 0 &&
+      linkedTestsTotal === 0 &&
       !allTestsAttempted &&
       !allTestsLoading &&
       backendAccessToken
@@ -609,7 +545,7 @@ export function TestsTabContent({
     }
   }, [
     agentTestsLoading,
-    agentTests.length,
+    linkedTestsTotal,
     allTestsAttempted,
     allTestsLoading,
     backendAccessToken,
@@ -639,173 +575,10 @@ export function TestsTabContent({
     };
   }, [showTestDropdown]);
 
-  // Fetch past test runs
-  useEffect(() => {
-    const fetchPastRuns = async () => {
-      if (!backendAccessToken) return;
-
-      try {
-        setPastRunsLoading(true);
-        const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL;
-        if (!backendUrl) {
-          throw new Error("BACKEND_URL environment variable is not set");
-        }
-
-        const response = await fetch(
-          `${backendUrl}/agent-tests/agent/${agentUuid}/runs`,
-          {
-            method: "GET",
-            headers: getDefaultHeaders(backendAccessToken),
-          },
-        );
-
-        if (response.status === 401) {
-          await signOut({ callbackUrl: "/login" });
-          return;
-        }
-
-        if (!response.ok) {
-          // Silently handle errors for past runs - it's not critical
-          reportError("Failed to fetch past runs");
-          return;
-        }
-
-        const data = await response.json();
-        setPastRuns(unwrapList<TestRun>(data));
-      } catch (err) {
-        reportError("Error fetching past runs:", err);
-      } finally {
-        setPastRunsLoading(false);
-      }
-    };
-
-    if (agentUuid && backendAccessToken) {
-      fetchPastRuns();
-    }
-  }, [agentUuid, backendAccessToken]);
-
-  // Poll pending runs (excluding the one being viewed in dialog)
-  useEffect(() => {
-    const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL;
-    if (!backendUrl || !backendAccessToken) return;
-
-    // Clear existing polling interval
-    if (pendingRunsPollingRef.current) {
-      clearInterval(pendingRunsPollingRef.current);
-      pendingRunsPollingRef.current = null;
-    }
-
-    const pollPendingRuns = async () => {
-      // Get the ID of the run currently being viewed in the dialog (use refs for current values)
-      const viewingRunId =
-        openTestRunIdRef.current ??
-        (viewingBenchmarkResultsRef.current && selectedPastRunRef.current
-          ? selectedPastRunRef.current.uuid
-          : null);
-
-      // Find pending runs that need polling (excluding the one being viewed)
-      // Use ref to get current pastRuns to avoid stale closure
-      const pendingRuns = pastRunsRef.current.filter(
-        (run) =>
-          (run.status === "pending" ||
-            run.status === "queued" ||
-            run.status === "in_progress") &&
-          run.uuid !== viewingRunId,
-      );
-
-      // If no pending runs to poll, skip this poll cycle
-      if (pendingRuns.length === 0) return;
-
-      for (const run of pendingRuns) {
-        // Double-check if this run is now being viewed in dialog
-        if (
-          openTestRunIdRef.current === run.uuid ||
-          (viewingBenchmarkResultsRef.current &&
-            selectedPastRunRef.current?.uuid === run.uuid)
-        ) {
-          continue;
-        }
-
-        try {
-          const endpoint =
-            run.type === "llm-unit-test"
-              ? `${backendUrl}/agent-tests/run/${run.uuid}`
-              : `${backendUrl}/agent-tests/benchmark/${run.uuid}`;
-
-          const response = await fetch(endpoint, {
-            method: "GET",
-            headers: getDefaultHeaders(backendAccessToken),
-          });
-
-          if (!response.ok) continue;
-
-          const result = await response.json();
-
-          // Update the run in pastRuns
-          setPastRuns((prev) =>
-            prev.map((r) => {
-              if (r.uuid !== run.uuid) return r;
-
-              if (run.type === "llm-unit-test") {
-                return {
-                  ...r,
-                  status: result.status,
-                  total_tests: result.total_tests ?? r.total_tests,
-                  passed: result.passed ?? r.passed,
-                  failed: result.failed ?? r.failed,
-                  results: result.results ?? r.results,
-                  updated_at: new Date().toISOString(),
-                };
-              } else {
-                return {
-                  ...r,
-                  status: result.status,
-                  model_results: result.model_results ?? r.model_results,
-                  updated_at: new Date().toISOString(),
-                };
-              }
-            }),
-          );
-        } catch (err) {
-          reportError(`Error polling run ${run.uuid}:`, err);
-          // Mark this specific run as failed
-          setPastRuns((prev) =>
-            prev.map((r) =>
-              r.uuid === run.uuid
-                ? {
-                    ...r,
-                    status: "failed",
-                    updated_at: new Date().toISOString(),
-                  }
-                : r,
-            ),
-          );
-        }
-      }
-    };
-
-    // Start polling every 3 seconds
-    pollPendingRuns(); // Poll immediately on mount/dependency change
-    pendingRunsPollingRef.current = setInterval(
-      pollPendingRuns,
-      POLLING_INTERVAL_MS,
-    );
-
-    return () => {
-      if (pendingRunsPollingRef.current) {
-        clearInterval(pendingRunsPollingRef.current);
-        pendingRunsPollingRef.current = null;
-      }
-    };
-  }, [
-    backendAccessToken,
-    openTestRunId,
-    viewingBenchmarkResults,
-    selectedPastRun,
-  ]);
-
-  // Filter out tests already attached to the agent
-  const agentTestUuids = new Set(agentTests.map((t) => t.uuid));
+  // Filter out tests already attached to the agent. The table shows one page
+  // at a time, so the whole linked list is fetched separately here — a test
+  // linked but sitting on another page must still be left out.
+  const agentTestUuids = new Set(linkedTestUuids);
   const availableTests = allTests.filter(
     (test) => !agentTestUuids.has(test.uuid),
   );
@@ -814,8 +587,7 @@ export function TestsTabContent({
   // so the select-all checkbox — which keys off `filteredAvailableTests` — only
   // picks rows matching the active type filter and query.
   const filteredAvailableTests = availableTests.filter((test) => {
-    if (dropdownTypeFilter !== "all" && test.type !== dropdownTypeFilter)
-      return false;
+    if (!matchesTestTypeFilter(test.type, dropdownTypeFilter)) return false;
     const q = searchQuery.toLowerCase();
     if (!q) return true;
     return test.name.toLowerCase().includes(q);
@@ -829,15 +601,72 @@ export function TestsTabContent({
       selectedAvailableUuids.has(test.uuid),
     );
 
-  // Filter agent tests by search query AND test type. Both filters apply
-  // together (AND). The type filter also constrains the select-all checkbox
-  // since it operates on `filteredAgentTests`.
-  const filteredAgentTests = agentTests.filter((test) => {
-    if (typeFilter !== "all" && test.type !== typeFilter) return false;
-    const q = testsSearchQuery.trim();
-    if (!q) return true;
-    return matchesSearchMode(test.name, q, testsSearchMode);
-  });
+  const testsPageCount =
+    pageSize > 0 ? Math.max(1, Math.ceil(agentTestsTotal / pageSize)) : 1;
+  const testsCurrentPage = Math.floor(testsOffset / pageSize) + 1;
+
+  // Ticks are per page: the bulk actions can only act on the rows in hand, so
+  // leaving them set while the reader turns the page would run or remove
+  // fewer tests than the count promises. "Every test matching" is the way to
+  // act on more than one page, and it is dropped here too, because a filter
+  // change redefines what it stands for.
+  useEffect(() => {
+    setSelectedTestUuids(new Set());
+    setSelectAllMatching(false);
+  }, [testsOffset, testsSearch, testsSearchMode, typeFilter, pageSize]);
+
+  /**
+   * Every test matching the search and the type is selected, not just the
+   * ticked rows on this page. Offered once every row on the page is ticked
+   * and there is more than one page. Any per-row tick drops it, since the
+   * actions cannot say "all of them except this one".
+   */
+  const [selectAllMatching, setSelectAllMatching] = useState(false);
+  const selectedTestCount = selectAllMatching
+    ? agentTestsTotal
+    : selectedTestUuids.size;
+
+  /**
+   * The tests a bulk action should act on. `allLinked` says the action covers
+   * every test linked to the agent, which Run and Compare send as no test ids
+   * at all; the tests themselves are only fetched when an action needs their
+   * ids, which is what Remove needs.
+   */
+  const selectedTestsForAction = async (): Promise<{
+    tests: TestData[];
+    allLinked: boolean;
+  }> => {
+    if (!selectAllMatching) {
+      return {
+        tests: agentTests.filter((t) => selectedTestUuids.has(t.uuid)),
+        allLinked: false,
+      };
+    }
+    if (!isFiltered) return { tests: [], allLinked: true };
+    if (!backendAccessToken) return { tests: [], allLinked: false };
+    // One page holding every match, so the action names them all.
+    const page = await fetchAgentTestsPage(backendAccessToken, {
+      agentUuid,
+      limit: agentTestsTotal,
+      offset: 0,
+      q: testsSearch,
+      qMode: testsSearchMode,
+      type: typeFilter,
+    });
+    return { tests: unwrapList<TestData>(page), allLinked: false };
+  };
+
+  /** The ids a removal should name, fetching them when the reader chose every
+   *  test rather than ticking rows. */
+  const selectedTestUuidsForRemoval = async (): Promise<string[]> => {
+    if (!selectAllMatching) return Array.from(selectedTestUuids);
+    if (!backendAccessToken) return [];
+    const { tests, allLinked } = await selectedTestsForAction();
+    const all = allLinked
+      ? await fetchAllAgentTests(backendAccessToken, agentUuid)
+      : tests;
+    return all.map((t) => t.uuid);
+  };
 
   // Toggle a single test's selection in the attach-existing dropdown.
   const toggleAvailableTest = (uuid: string) => {
@@ -868,6 +697,34 @@ export function TestsTabContent({
       }
       return next;
     });
+  };
+
+  // Reads a plain-language message out of a failed link-tests-to-agent
+  // response (POST /agent-tests, or /tests/bulk when it best-effort links
+  // to this agent). The backend rejects the whole batch with a 400 when a
+  // test's type doesn't match the agent's kind (e.g. a general test on a
+  // conversation agent), so we try to recognise that case and word it for a
+  // non-technical reader. Anything else, including a body we cannot read,
+  // uses `fallback` rather than guessing at a mismatch.
+  const readLinkTestsErrorMessage = async (
+    response: Response,
+    fallback: string,
+  ): Promise<string> => {
+    const typeMismatchMessage =
+      "These tests can't be linked to this agent because their type doesn't match the agent's kind.";
+    try {
+      const data = (await response.clone().json()) as { detail?: unknown };
+      const detail = typeof data?.detail === "string" ? data.detail : "";
+      // Only claim a type mismatch when the backend actually says so. An
+      // unreadable body (an HTML 502, a gateway timeout) tells us nothing
+      // about types, and guessing sends the reader off to change test types
+      // over what is really an outage.
+      return /type|interaction|kind|nature|mismatch/i.test(detail)
+        ? typeMismatchMessage
+        : fallback;
+    } catch {
+      return fallback;
+    }
   };
 
   // Attach all selected tests to the agent in a single request. The
@@ -901,7 +758,12 @@ export function TestsTabContent({
       }
 
       if (!response.ok) {
-        throw new Error("Failed to add tests to agent");
+        throw new Error(
+          await readLinkTestsErrorMessage(
+            response,
+            "Failed to add tests to agent",
+          ),
+        );
       }
 
       // Refetch the agent's tests instead of locally splicing them in, so the
@@ -911,9 +773,13 @@ export function TestsTabContent({
       setSearchQuery("");
       setDropdownTypeFilter("all");
       setSelectedAvailableUuids(new Set());
-      await fetchAgentTests();
+      // The newest links are at the top of the list, so show the first page.
+      await showFirstTestsPage();
     } catch (err) {
       reportError("Error adding tests to agent:", err);
+      toast.error(
+        err instanceof Error ? err.message : "Failed to add tests to agent",
+      );
     } finally {
       setIsAddingTests(false);
     }
@@ -946,17 +812,22 @@ export function TestsTabContent({
       }
 
       const evalType = config.evaluation.type;
-      const usesEvaluators =
-        evalType === "response" || evalType === "conversation";
+      const usesEvaluators = carriesEvaluators(evalType);
       const testItem: {
         name: string;
-        conversation_history: TestConfig["history"];
+        input?: string;
+        conversation_history?: TestConfig["history"];
         evaluators?: EvaluatorRefPayload[];
         tool_calls?: NonNullable<TestConfig["evaluation"]["tool_calls"]>;
         inputs?: Record<string, unknown>;
       } = {
         name: newTestName.trim(),
-        conversation_history: config.history,
+        // Exactly one of the two: a general agent's test holds its single
+        // input, a conversation agent's holds the history. Sending both, or
+        // neither, is rejected by the backend.
+        ...(typeof config.input === "string"
+          ? { input: config.input }
+          : { conversation_history: config.history }),
         ...(config.inputs &&
           Object.keys(config.inputs).length > 0 && { inputs: config.inputs }),
       };
@@ -994,7 +865,9 @@ export function TestsTabContent({
           setIsCreating(false);
           return;
         }
-        throw new Error("Failed to create test");
+        throw new Error(
+          await readLinkTestsErrorMessage(response, "Failed to create test"),
+        );
       }
 
       // Bulk endpoint creates the test atomically but links it best-effort.
@@ -1007,7 +880,8 @@ export function TestsTabContent({
         uuids?: string[] | null;
         warnings?: string[] | null;
       } | null;
-      await fetchAgentTests();
+      // A new test is at the top of the list, so show the first page.
+      await showFirstTestsPage();
       if (result?.warnings && result.warnings.length > 0) {
         setCreateError(
           `Test created but could not be attached to this agent: ${result.warnings.join("; ")}`,
@@ -1070,17 +944,6 @@ export function TestsTabContent({
     resetTestDialog();
   };
 
-  // Prepend the "pending" row for a run that was just created, so it shows in
-  // the past-runs list straight away. The poller below takes it from there.
-  const addOptimisticTestRun = (taskId: string, tests: TestData[]) => {
-    const newRun: TestRun = makeOptimisticTestRun(
-      taskId,
-      tests,
-      new Date().toISOString(),
-    );
-    setPastRuns((prev) => [newRun, ...prev]);
-  };
-
   // The one place a run is started from this tab: create it, show its pending
   // row, then open the dialog on the new run id. Pass `allLinked` to run every
   // test linked to the agent rather than the given subset.
@@ -1107,10 +970,14 @@ export function TestsTabContent({
         backendAccessToken,
         agentUuid,
         allLinked ? null : tests.map((t) => t.uuid),
+        // `tests` is only a page (or empty, for "every matching test with no
+        // filter applied") whenever allLinked is true — the real count is the
+        // server-reported total, not this page's length.
+        allLinked ? linkedTestsTotal : tests.length,
       );
       if (!taskId) return null;
-      addOptimisticTestRun(taskId, tests);
-      setOpenTestRunId(taskId);
+      onRunStarted?.();
+      openTestRun(taskId);
       return taskId;
     } finally {
       setStartingRun(null);
@@ -1142,41 +1009,6 @@ export function TestsTabContent({
 
   // Test is already saved when this prompt is shown. Declining (Not now / X)
   // keeps the test but skips updating the agent's default evaluators.
-  const dismissAgentDefaultsPrompt = () => {
-    if (isAttachingDefaults) return;
-    setAgentDefaultsPrompt(null);
-    setAgentDefaultsError(null);
-    closeTestDialogAfterSave();
-  };
-
-  const confirmAddAgentDefaults = async () => {
-    if (!agentDefaultsPrompt || !backendAccessToken) return;
-    try {
-      setIsAttachingDefaults(true);
-      setAgentDefaultsError(null);
-      // Add-only, single call: the prompt already holds just the evaluators
-      // not yet on the agent; existing links are left intact.
-      await addEvaluatorsToAgent(
-        agentUuid,
-        agentDefaultsPrompt.map((ev) => ev.uuid),
-        backendAccessToken,
-      );
-      await loadAgentEvaluators();
-      setAgentDefaultsPrompt(null);
-      setAgentDefaultsError(null);
-      closeTestDialogAfterSave();
-    } catch (err) {
-      reportError("Error adding evaluators to agent defaults:", err);
-      setAgentDefaultsError(
-        err instanceof Error
-          ? err.message
-          : "Failed to update default evaluators",
-      );
-    } finally {
-      setIsAttachingDefaults(false);
-    }
-  };
-
   // Fetch a test's details by UUID and open the dialog in edit mode.
   // Hydrates the same shape the standalone /tests page uses, so the dialog
   // can be reused as-is.
@@ -1340,7 +1172,7 @@ export function TestsTabContent({
       // tool-invocation tests so existing links are left untouched.
       const body: {
         name: string;
-        type: "response" | "tool_call" | "conversation";
+        type: "response" | "tool_call" | "conversation" | "general";
         config: TestConfig;
         evaluators?: EvaluatorRefPayload[];
       } = {
@@ -1348,10 +1180,7 @@ export function TestsTabContent({
         type: config.evaluation.type,
         config: config,
       };
-      if (
-        config.evaluation.type === "response" ||
-        config.evaluation.type === "conversation"
-      ) {
+      if (carriesEvaluators(config.evaluation.type)) {
         body.evaluators = evaluators;
       }
 
@@ -1397,11 +1226,9 @@ export function TestsTabContent({
         );
         return;
       }
-      const prompted =
-        config.evaluation.type === "response" ||
-        config.evaluation.type === "conversation"
-          ? await maybePromptAgentDefaults(evaluators)
-          : false;
+      const prompted = carriesEvaluators(config.evaluation.type)
+        ? await maybePromptAgentDefaults(evaluators)
+        : false;
       if (!prompted) {
         closeTestDialogAfterSave();
       }
@@ -1416,6 +1243,16 @@ export function TestsTabContent({
   };
 
   const toggleTestSelection = (uuid: string) => {
+    if (selectAllMatching) {
+      // Leaving "every test matching": no action can say "all except this
+      // one", so it collapses to this page's rows minus the one just
+      // unticked, all of which were showing as ticked.
+      const next = new Set(agentTests.map((t) => t.uuid));
+      next.delete(uuid);
+      setSelectedTestUuids(next);
+      setSelectAllMatching(false);
+      return;
+    }
     setSelectedTestUuids((prev) => {
       const newSet = new Set(prev);
       if (newSet.has(uuid)) {
@@ -1428,30 +1265,42 @@ export function TestsTabContent({
   };
 
   const toggleSelectAll = () => {
-    if (selectedTestUuids.size === filteredAgentTests.length) {
+    if (selectAllMatching || selectedTestUuids.size === agentTests.length) {
       setSelectedTestUuids(new Set());
+      setSelectAllMatching(false);
     } else {
-      setSelectedTestUuids(new Set(filteredAgentTests.map((t) => t.uuid)));
+      setSelectedTestUuids(new Set(agentTests.map((t) => t.uuid)));
     }
   };
 
   // Open delete confirmation dialog (single)
-  const openDeleteDialog = (
-    test: TestData,
-    mode: "remove" | "permanent" = "remove",
-  ) => {
+  const openDeleteDialog = (test: TestData) => {
     setTestToDelete(test);
     setTestsToDeleteBulk([]);
-    setDeleteMode(mode);
+    setDeleteError(null);
     setDeleteDialogOpen(true);
   };
 
   // Open bulk delete confirmation dialog
-  const openBulkDeleteDialog = (mode: "remove" | "permanent" = "remove") => {
-    if (selectedTestUuids.size === 0) return;
+  const openBulkDeleteDialog = async () => {
+    if (selectedTestCount === 0) return;
+    // When the reader chose every matching test, the ids come from the server
+    // rather than the rows on screen, so this step can fail on its own.
+    // Without the catch the click would open nothing and say nothing.
+    let uuids: string[];
+    try {
+      uuids = await selectedTestUuidsForRemoval();
+    } catch (err) {
+      reportError("Error reading which tests to delete:", err);
+      toast.error(
+        "Could not get the list of tests to delete. Please try again.",
+      );
+      return;
+    }
+    if (uuids.length === 0) return;
     setTestToDelete(null);
-    setTestsToDeleteBulk(Array.from(selectedTestUuids));
-    setDeleteMode(mode);
+    setTestsToDeleteBulk(uuids);
+    setDeleteError(null);
     setDeleteDialogOpen(true);
   };
 
@@ -1461,52 +1310,12 @@ export function TestsTabContent({
       setDeleteDialogOpen(false);
       setTestToDelete(null);
       setTestsToDeleteBulk([]);
-      setDeleteMode("remove");
+      setDeleteError(null);
     }
   };
 
-  // Handle clicking on a past run row
-  const handlePastRunClick = (run: TestRun) => {
-    if (run.type === "llm-unit-test") {
-      setOpenTestRunId(run.uuid);
-      return;
-    }
-    setSelectedPastRun(run);
-    setViewingBenchmarkResults(true);
-  };
-
-  // Rerun a completed benchmark with the same models and test subset, swapping
-  // the view dialog for a fresh live benchmark (skips the model picker).
-  const handleRerunBenchmark = (
-    models: string[],
-    testUuids: string[],
-    testNames: string[],
-  ) => {
-    setViewingBenchmarkResults(false);
-    setSelectedPastRun(null);
-    benchmarkRerun.start({
-      agentUuid,
-      agentName,
-      models,
-      testUuids,
-      testNames,
-    });
-  };
-
-  // Handle when a new benchmark is created. Models aren't known here (the
-  // picker owns them), so the row shows "0 models" until the poller fills it in.
-  const handleBenchmarkCreated = (taskId: string) => {
-    const newRun: TestRun = makeOptimisticBenchmarkRun(
-      taskId,
-      [],
-      new Date().toISOString(),
-    );
-    setPastRuns((prev) => [newRun, ...prev]);
-    // Polling is handled by the useEffect that watches pastRuns for pending items
-  };
-
-  // Remove test(s) from agent OR delete them permanently from the user's
-  // entire test library, depending on `deleteMode`.
+  // Delete the test(s) from the workspace. This tab has no detach-only
+  // action: deleting a test here takes it off every agent that uses it.
   const handleRemoveTest = async () => {
     const uuidsToRemove =
       testsToDeleteBulk.length > 0
@@ -1518,87 +1327,60 @@ export function TestsTabContent({
 
     try {
       setIsDeleting(true);
+      setDeleteError(null);
       const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL;
       if (!backendUrl) {
         throw new Error("BACKEND_URL environment variable is not set");
       }
 
-      // Track which uuids the backend actually deleted in permanent mode —
-      // tests not owned by the caller are skipped server-side.
-      let actuallyDeleted: string[] = uuidsToRemove;
-
-      if (deleteMode === "permanent") {
-        // Single bulk call: handles 1 or many uuids; backend soft-deletes the
-        // test rows and cascades to every agent_tests link.
-        const response = await fetch(
-          `${backendUrl}/agent-tests/bulk-delete-tests`,
-          {
-            method: "POST",
-            headers: {
-              ...getDefaultHeaders(backendAccessToken),
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-              agent_uuid: agentUuid,
-              test_uuids: uuidsToRemove,
-            }),
+      // Single bulk call: handles 1 or many uuids; backend soft-deletes the
+      // test rows and cascades to every agent_tests link.
+      const response = await fetch(
+        `${backendUrl}/agent-tests/bulk-delete-tests`,
+        {
+          method: "POST",
+          headers: {
+            ...getDefaultHeaders(backendAccessToken),
+            "Content-Type": "application/json",
           },
-        );
+          body: JSON.stringify({
+            agent_uuid: agentUuid,
+            test_uuids: uuidsToRemove,
+          }),
+        },
+      );
 
-        if (response.status === 401) {
-          await signOut({ callbackUrl: "/login" });
-          return;
-        }
-
-        if (!response.ok) {
-          throw new Error("Failed to delete test(s)");
-        }
-
-        const data: {
-          deleted_count: number;
-          deleted_test_uuids?: string[];
-        } = await response.json();
-        actuallyDeleted = data.deleted_test_uuids ?? uuidsToRemove;
-      } else {
-        for (const uuid of uuidsToRemove) {
-          const response = await fetch(`${backendUrl}/agent-tests`, {
-            method: "DELETE",
-            headers: {
-              ...getDefaultHeaders(backendAccessToken),
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-              agent_uuid: agentUuid,
-              test_uuid: uuid,
-            }),
-          });
-
-          if (response.status === 401) {
-            await signOut({ callbackUrl: "/login" });
-            return;
-          }
-
-          if (!response.ok) {
-            throw new Error("Failed to remove test from agent");
-          }
-        }
+      if (response.status === 401) {
+        await signOut({ callbackUrl: "/login" });
+        return;
       }
+
+      if (!response.ok) {
+        throw new Error("Failed to delete test(s)");
+      }
+
+      const data: {
+        deleted_count: number;
+        deleted_test_uuids?: string[];
+      } = await response.json();
+      // Tests not owned by the caller are skipped server-side, so only the
+      // ones the backend names have gone.
+      const actuallyDeleted = data.deleted_test_uuids ?? uuidsToRemove;
 
       const removedSet = new Set(actuallyDeleted);
-      setAgentTests((prev) => prev.filter((t) => !removedSet.has(t.uuid)));
-      // When deleting permanently, also drop the test from the "all tests"
-      // dropdown so it doesn't reappear as available to add.
-      if (deleteMode === "permanent") {
-        setAllTests((prev) => prev.filter((t) => !removedSet.has(t.uuid)));
-      }
+      handleTestsRemoved(actuallyDeleted.length);
+      // Also drop the test from the "add an existing test" list so it does
+      // not reappear as available to add.
+      setAllTests((prev) => prev.filter((t) => !removedSet.has(t.uuid)));
       setSelectedTestUuids(new Set());
+      setSelectAllMatching(false);
       closeDeleteDialog();
     } catch (err) {
-      reportError(
-        deleteMode === "permanent"
-          ? "Error deleting test(s):"
-          : "Error removing test(s) from agent:",
-        err,
+      reportError("Error deleting test(s):", err);
+      setDeleteError(
+        uuidsToRemove.length > 1
+          ? "Could not delete these tests. Please try again."
+          : "Could not delete this test. Please try again.",
       );
     } finally {
       setIsDeleting(false);
@@ -1803,154 +1585,6 @@ export function TestsTabContent({
     </div>
   );
 
-  const pastRunsPanel = (
-    <div className="w-full lg:w-[400px] xl:w-[560px] flex-shrink-0 border border-border rounded-xl overflow-hidden">
-      <div className="px-3 md:px-4 py-2 md:py-3">
-        <h3 className="text-sm md:text-base font-semibold text-foreground">
-          Past runs
-        </h3>
-      </div>
-
-      <div className="overflow-y-auto max-h-[300px] lg:max-h-[500px]">
-        {pastRunsLoading ? (
-          <div className="flex items-center justify-center py-6 md:py-8">
-            <svg
-              className="w-5 h-5 animate-spin text-muted-foreground"
-              fill="none"
-              viewBox="0 0 24 24"
-            >
-              <circle
-                className="opacity-25"
-                cx="12"
-                cy="12"
-                r="10"
-                stroke="currentColor"
-                strokeWidth="4"
-              ></circle>
-              <path
-                className="opacity-75"
-                fill="currentColor"
-                d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-              ></path>
-            </svg>
-          </div>
-        ) : pastRuns.length === 0 ? (
-          <div className="py-6 md:py-8 text-center">
-            <p className="text-xs md:text-sm text-muted-foreground">
-              No test runs yet
-            </p>
-          </div>
-        ) : (
-          pastRuns.map((run) => (
-            <div
-              key={run.uuid}
-              onClick={() => handlePastRunClick(run)}
-              className="flex flex-col sm:grid sm:grid-cols-[minmax(0,1fr)_5.75rem_5rem_9.25rem] sm:items-start sm:justify-items-stretch gap-2 sm:gap-2 xl:grid-cols-[minmax(0,1fr)_6.25rem_5.75rem_11.5rem] xl:gap-3 px-3 md:px-4 py-2 md:py-2 border-b border-border last:border-b-0 hover:bg-muted/20 transition-colors cursor-pointer"
-            >
-              <div className="flex items-start justify-between gap-2 sm:block min-w-0">
-                <span
-                  className="text-xs md:text-sm font-medium text-foreground block min-w-0 truncate"
-                  title={getTestRunDisplayName(run)}
-                >
-                  {getTestRunDisplayName(run)}
-                </span>
-                <span className="sm:hidden text-xs text-muted-foreground">
-                  {formatRelativeTime(run.updated_at)}
-                </span>
-              </div>
-              <span
-                className={`hidden sm:flex sm:w-full sm:min-w-0 sm:items-center sm:justify-center px-2 py-0.5 rounded text-xs font-medium ${
-                  run.type === "llm-unit-test"
-                    ? "bg-blue-500/20 text-blue-400"
-                    : "bg-purple-500/20 text-purple-400"
-                }`}
-              >
-                {run.type === "llm-unit-test" ? "Test" : "Benchmark"}
-              </span>
-              <span className="hidden sm:block sm:w-full sm:min-w-0 text-sm text-muted-foreground text-right tabular-nums">
-                {formatRelativeTime(run.updated_at)}
-              </span>
-              <div className="flex flex-wrap items-center sm:justify-end gap-2 sm:justify-self-end">
-                {run.status === "pending" ||
-                run.status === "queued" ||
-                run.status === "in_progress" ? (
-                  <span className="inline-flex items-center whitespace-nowrap px-2 py-0.5 rounded text-xs font-medium bg-yellow-500/20 text-yellow-500">
-                    <svg
-                      className="w-3 h-3 animate-spin mr-1"
-                      fill="none"
-                      viewBox="0 0 24 24"
-                    >
-                      <circle
-                        className="opacity-25"
-                        cx="12"
-                        cy="12"
-                        r="10"
-                        stroke="currentColor"
-                        strokeWidth="4"
-                      ></circle>
-                      <path
-                        className="opacity-75"
-                        fill="currentColor"
-                        d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-                      ></path>
-                    </svg>
-                    Running
-                  </span>
-                ) : run.type === "llm-unit-test" ? (
-                  (() => {
-                    // Prefer a per-test breakdown so a run whose tests errored
-                    // out shows "N Success / N Fail / N Error" instead of a
-                    // single blanket "Error" pill. Fall back to the run-level
-                    // status only when there are no usable results.
-                    const breakdown = getUnitTestBreakdown(run.results);
-                    if (!breakdown) {
-                      return run.status === "failed" ? (
-                        <span className="inline-flex items-center whitespace-nowrap px-2 py-0.5 rounded text-xs font-medium bg-red-100 text-red-700 dark:bg-red-500/20 dark:text-red-500">
-                          Error
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center whitespace-nowrap px-2 py-0.5 rounded text-xs font-medium bg-green-100 text-green-700 dark:bg-green-500/20 dark:text-green-500">
-                          Complete
-                        </span>
-                      );
-                    }
-                    return (
-                      <>
-                        {breakdown.passed > 0 && (
-                          <span className="inline-flex items-center whitespace-nowrap px-2 py-0.5 rounded text-xs font-medium bg-green-100 text-green-700 dark:bg-green-500/20 dark:text-green-500">
-                            {breakdown.passed} Success
-                          </span>
-                        )}
-                        {breakdown.failed > 0 && (
-                          <span className="inline-flex items-center whitespace-nowrap px-2 py-0.5 rounded text-xs font-medium bg-red-100 text-red-700 dark:bg-red-500/20 dark:text-red-500">
-                            {breakdown.failed} Fail
-                          </span>
-                        )}
-                        {breakdown.errored > 0 && (
-                          <span className="inline-flex items-center whitespace-nowrap px-2 py-0.5 rounded text-xs font-medium bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-500">
-                            {breakdown.errored} Error
-                          </span>
-                        )}
-                      </>
-                    );
-                  })()
-                ) : run.status === "failed" ? (
-                  <span className="inline-flex items-center whitespace-nowrap px-2 py-0.5 rounded text-xs font-medium bg-red-100 text-red-700 dark:bg-red-500/20 dark:text-red-500">
-                    Error
-                  </span>
-                ) : (
-                  <span className="inline-flex items-center whitespace-nowrap px-2 py-0.5 rounded text-xs font-medium bg-green-100 text-green-700 dark:bg-green-500/20 dark:text-green-500">
-                    Complete
-                  </span>
-                )}
-              </div>
-            </div>
-          ))
-        )}
-      </div>
-    </div>
-  );
-
   return (
     <div className="flex flex-col">
       {/* Header — only shown when the agent has at least one test
@@ -1959,7 +1593,7 @@ export function TestsTabContent({
           tests" actions (Add / Create / Bulk upload) on the right.
           Multi-select bulk actions (Run / Remove / Delete subset) live
           above the table in their own toolbar, not here. */}
-      {agentTests.length > 0 && (
+      {linkedTestsTotal > 0 && (
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-5 md:mb-6">
           {/* Left group: act-on-the-tests buttons. */}
           <div className="flex flex-wrap items-center gap-2 md:gap-3">
@@ -1967,14 +1601,20 @@ export function TestsTabContent({
             <div>
               <button
                 data-tour="tests-run-all"
-                onClick={() => {
-                  if (agentTests.length > maxRowsPerEval) {
-                    showLimitToast(
-                      `You can only run up to ${maxRowsPerEval} tests at a time.`,
-                    );
+                onClick={async () => {
+                  // Checked here as well as in the function that starts the
+                  // run, so the reader is not asked to confirm a run that
+                  // cannot start.
+                  if (
+                    await overEvalLimit(
+                      backendAccessToken,
+                      linkedTestsTotal,
+                      "tests",
+                    )
+                  ) {
                     return;
                   }
-                  void launchTestRun(agentTests, true, "all");
+                  setRunAllConfirmOpen(true);
                 }}
                 disabled={startingRun !== null}
                 aria-busy={startingRun === "all"}
@@ -2016,9 +1656,28 @@ export function TestsTabContent({
                 </>
               }
               isConnectionUnverified={isConnectionUnverified}
-              isBenchmarkDisabled={isBenchmarkDisabled}
-              onClick={() => {
-                setBenchmarkTestSubset(null);
+              isBenchmarkDisabled={
+                isBenchmarkDisabled && !canEnableBenchmarkHere
+              }
+              onClick={async () => {
+                // Comparing against even one model already runs every
+                // linked test once, so the test count alone can rule a
+                // run out before the model picker even opens.
+                if (
+                  await overEvalLimit(
+                    backendAccessToken,
+                    linkedTestsTotal,
+                    "tests",
+                  )
+                ) {
+                  return;
+                }
+                // No tests named means every test linked to the agent.
+                setBenchmarkTests([]);
+                if (canEnableBenchmarkHere) {
+                  setEnableBenchmarkOpen(true);
+                  return;
+                }
                 setBenchmarkDialogOpen(true);
               }}
             />
@@ -2026,7 +1685,7 @@ export function TestsTabContent({
 
           {/* Right group: add-more-tests buttons. */}
           <div className="flex flex-wrap items-center gap-2 md:gap-3">
-            {renderAddTestControl()}
+            {SHOW_ADD_EXISTING_TEST && renderAddTestControl()}
             {/* Create test / Bulk upload (new tests, auto-attached to this agent) */}
             {renderNewTestButtons()}
           </div>
@@ -2041,7 +1700,7 @@ export function TestsTabContent({
           so showing the empty state before it resolves makes it briefly look
           like there are no tests available to add. */}
       {agentTestsLoading ||
-      (!agentTestsError && agentTests.length === 0 && !allTestsAttempted) ? (
+      (!agentTestsError && linkedTestsTotal === 0 && !allTestsAttempted) ? (
         <div className="flex-1 border border-border rounded-xl p-6 md:p-12 flex flex-col items-center justify-center bg-muted/20">
           <div className="flex items-center gap-3">
             <svg
@@ -2077,9 +1736,7 @@ export function TestsTabContent({
             Retry
           </button>
         </div>
-      ) : agentTests.length === 0 &&
-        !pastRunsLoading &&
-        pastRuns.length === 0 ? (
+      ) : linkedTestsTotal === 0 ? (
         <div className="flex-1 border border-border rounded-xl p-6 md:p-12 flex flex-col items-center justify-center bg-muted/20">
           <div className="w-12 md:w-14 h-12 md:h-14 rounded-xl bg-muted flex items-center justify-center mb-3 md:mb-4">
             <svg
@@ -2107,54 +1764,19 @@ export function TestsTabContent({
                 empty. On a fetch failure (`allTestsAttempted && !allTestsFetched`)
                 leave it visible — clicking it re-fetches via the
                 dropdown's own effect. */}
-            {(allTests.length > 0 || (allTestsAttempted && !allTestsFetched)) &&
+            {SHOW_ADD_EXISTING_TEST &&
+              (allTests.length > 0 ||
+                (allTestsAttempted && !allTestsFetched)) &&
               renderAddTestControl()}
             {renderNewTestButtons()}
           </div>
         </div>
-      ) : agentTests.length === 0 ? (
-        <div className="flex-1 flex flex-col lg:flex-row gap-4 md:gap-6">
-          <div className="flex-1 flex flex-col min-w-0">
-            <div className="flex-1 border border-border rounded-xl p-6 md:p-10 flex flex-col items-center justify-center bg-muted/20 min-h-[220px] md:min-h-[280px]">
-              <div className="w-12 md:w-14 h-12 md:h-14 rounded-xl bg-muted flex items-center justify-center mb-3 md:mb-4">
-                <svg
-                  className="w-7 h-7 text-muted-foreground"
-                  viewBox="0 0 24 24"
-                  fill="currentColor"
-                >
-                  <path d="M9 3h6v2h-1v4.5l4.5 7.5c.5.83.5 1.5-.17 2.17-.67.67-1.34.83-2.33.83H8c-1 0-1.67-.17-2.33-.83-.67-.67-.67-1.34-.17-2.17L10 9.5V5H9V3zm3 8.5L8.5 17h7L12 11.5z" />
-                </svg>
-              </div>
-              <h3 className="text-base md:text-lg font-semibold text-foreground mb-1 text-center">
-                No tests attached
-              </h3>
-              <p className="text-sm md:text-base text-muted-foreground text-center max-w-md mb-0">
-                This agent doesn&apos;t have any tests linked right now.
-                {allTestsFetched && allTests.length === 0
-                  ? " Create a new test or upload tests in bulk."
-                  : " Add an existing test or create a new one."}
-              </p>
-              <div className="flex flex-wrap justify-center gap-2 md:gap-3 mt-3 md:mt-4 w-full">
-                {/* Hide Add-test only when we've confirmed the library is
-                empty. On a fetch failure (`allTestsAttempted && !allTestsFetched`)
-                leave it visible — clicking it re-fetches via the
-                dropdown's own effect. */}
-                {(allTests.length > 0 ||
-                  (allTestsAttempted && !allTestsFetched)) &&
-                  renderAddTestControl()}
-                {renderNewTestButtons()}
-              </div>
-            </div>
-          </div>
-          {pastRunsPanel}
-        </div>
       ) : (
-        <div className="flex-1 flex flex-col lg:flex-row gap-4 md:gap-6">
+        <div className="flex-1 flex flex-col">
           {/* Left Panel - Tests Table */}
           <div className="flex-1 flex flex-col min-w-0">
-            {/* Search input with inline match-mode selector — full width so
-                long test names have room to wrap; the type filter sits below
-                it on its own row. */}
+            {/* Search — the backend matches on the test name, so it covers
+                every linked test and not only the page on screen. */}
             <SearchModeInput
               value={testsSearchQuery}
               onChange={setTestsSearchQuery}
@@ -2163,12 +1785,9 @@ export function TestsTabContent({
               placeholder="Search tests"
               className="mb-3 md:mb-4"
             />
-            {/* Type filter — iOS-style segmented control. Visually
-                differentiated from the action buttons in the page header
-                (rectangular, h-9/h-10, foreground/border styling) by
-                using a muted pill track with smaller rounded chips, a
-                leading "Filter" label, and a softer height. Sits on its
-                own row below the search bar. */}
+
+            {/* Type filter. Like the search, the backend does the filtering,
+                so the count and the pages cover every test of that kind. */}
             <div className="flex items-center gap-2 mb-3 md:mb-4">
               <svg
                 className="w-3.5 h-3.5 text-muted-foreground"
@@ -2186,31 +1805,8 @@ export function TestsTabContent({
               <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
                 Type
               </span>
-              <TestTypeFilter
-                value={typeFilter}
-                onChange={(value) => {
-                  setTypeFilter(value);
-                  // Drop any selection that no longer matches the new
-                  // filter so the bulk-action counts don't drift from
-                  // what's visible.
-                  setSelectedTestUuids((prev) => {
-                    if (prev.size === 0) return prev;
-                    const next = new Set<string>();
-                    for (const t of agentTests) {
-                      if (!prev.has(t.uuid)) continue;
-                      if (value !== "all" && t.type !== value) continue;
-                      next.add(t.uuid);
-                    }
-                    return next;
-                  });
-                }}
-              />
+              <TestTypeFilter value={typeFilter} onChange={setTypeFilter} />
             </div>
-
-            <p className="text-sm text-muted-foreground mb-3 md:mb-4">
-              {filteredAgentTests.length}{" "}
-              {filteredAgentTests.length === 1 ? "test" : "tests"}
-            </p>
 
             {/* Bulk-action toolbar — sits immediately above the table when
                 at least one row is selected. Modelled on the same pattern
@@ -2218,30 +1814,61 @@ export function TestsTabContent({
                 feel consistent: a muted strip with an "N selected"
                 count on the left and unprefixed action buttons on the
                 right (count is on the strip, not duplicated per button). */}
-            {selectedTestUuids.size > 0 && (
-              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 sm:gap-3 rounded-md border border-border bg-muted/30 px-3 py-2 mb-3 md:mb-4">
-                <span className="text-sm">
-                  <span className="font-medium">{selectedTestUuids.size}</span>{" "}
-                  {selectedTestUuids.size === 1 ? "test" : "tests"} selected
-                </span>
+            {(selectedTestUuids.size > 0 || selectAllMatching) && (
+              <div
+                className={`flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 sm:gap-3 rounded-md border px-3 py-2 mb-3 md:mb-4 transition-colors ${
+                  selectAllMatching
+                    ? "border-amber-500/50 bg-amber-500/10"
+                    : "border-border bg-muted/30"
+                }`}
+              >
+                <div
+                  className={`flex flex-wrap items-center gap-2 text-sm ${
+                    selectAllMatching
+                      ? "text-amber-700 dark:text-amber-300"
+                      : ""
+                  }`}
+                >
+                  <span>
+                    <span className="font-medium">{selectedTestCount}</span>{" "}
+                    {selectedTestCount === 1 ? "test" : "tests"} selected
+                    {selectAllMatching && loadedTestsSearch ? (
+                      <span className="opacity-80">
+                        {" "}
+                        matching &ldquo;{loadedTestsSearch}&rdquo;
+                      </span>
+                    ) : null}
+                  </span>
+                  {/* Ticking every row on the page only covers this page, so
+                      offer the rest of the list when there is more of it. */}
+                  {!selectAllMatching &&
+                    agentTests.length > 0 &&
+                    selectedTestUuids.size === agentTests.length &&
+                    agentTestsTotal > agentTests.length && (
+                      <button
+                        onClick={() => setSelectAllMatching(true)}
+                        className="inline-flex items-center h-7 px-2.5 rounded-md text-xs font-medium border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 hover:border-amber-500/60 transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        Select all {agentTestsTotal} test
+                        {agentTestsTotal === 1 ? "" : "s"}
+                        {testsSearch ? ` matching "${testsSearch}"` : ""}
+                      </button>
+                    )}
+                </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <button
-                    onClick={() => setSelectedTestUuids(new Set())}
+                    onClick={() => {
+                      setSelectedTestUuids(new Set());
+                      setSelectAllMatching(false);
+                    }}
                     className="h-8 px-3 rounded-md text-sm font-medium text-muted-foreground hover:text-foreground hover:bg-muted transition-colors cursor-pointer"
                   >
                     Clear
                   </button>
                   <button
-                    onClick={() => openBulkDeleteDialog("remove")}
-                    title="Detach from this agent only — the test stays in your library"
+                    onClick={() => void openBulkDeleteDialog()}
+                    title="Delete the selected tests"
                     className="h-8 px-3 rounded-md text-sm font-medium border border-red-500/30 bg-red-500/10 text-red-500 hover:bg-red-500/20 transition-colors cursor-pointer"
-                  >
-                    Remove
-                  </button>
-                  <button
-                    onClick={() => openBulkDeleteDialog("permanent")}
-                    title="Permanently delete from your test library"
-                    className="h-8 px-3 rounded-md text-sm font-medium bg-red-700 text-white hover:bg-red-800 transition-colors cursor-pointer"
                   >
                     Delete
                   </button>
@@ -2249,38 +1876,64 @@ export function TestsTabContent({
                     size="bulk"
                     label="Compare"
                     isConnectionUnverified={isConnectionUnverified}
-                    isBenchmarkDisabled={isBenchmarkDisabled}
-                    onClick={() => {
-                      const selected = agentTests.filter((t) =>
-                        selectedTestUuids.has(t.uuid),
-                      );
-                      if (selected.length === 0) return;
-                      setBenchmarkTestSubset(selected);
-                      setBenchmarkDialogOpen(true);
+                    isBenchmarkDisabled={
+                      isBenchmarkDisabled && !canEnableBenchmarkHere
+                    }
+                    onClick={async () => {
+                      // `selectedTestCount` is already known — check it before
+                      // resolving the selection or opening any dialog.
+                      if (
+                        await overEvalLimit(
+                          backendAccessToken,
+                          selectedTestCount,
+                          "tests",
+                        )
+                      ) {
+                        return;
+                      }
+                      const { tests, allLinked } =
+                        await selectedTestsForAction();
+                      // No tests named means every test linked to the agent.
+                      if (!allLinked && tests.length === 0) return;
+                      setBenchmarkTests(allLinked ? [] : tests);
+                      if (canEnableBenchmarkHere) {
+                        setEnableBenchmarkOpen(true);
+                      } else {
+                        setBenchmarkDialogOpen(true);
+                      }
                       setSelectedTestUuids(new Set());
+                      setSelectAllMatching(false);
                     }}
                   />
                   <div>
                     <button
-                      onClick={() => {
-                        if (selectedTestUuids.size > maxRowsPerEval) {
-                          showLimitToast(
-                            `You can only run up to ${maxRowsPerEval} tests at a time.`,
-                          );
+                      onClick={async () => {
+                        // `selectedTestCount` is already known — check it
+                        // before resolving the selection.
+                        if (
+                          await overEvalLimit(
+                            backendAccessToken,
+                            selectedTestCount,
+                            "tests",
+                          )
+                        ) {
                           return;
                         }
-                        const selected = agentTests.filter((t) =>
-                          selectedTestUuids.has(t.uuid),
-                        );
-                        if (selected.length === 0) return;
+                        const { tests, allLinked } =
+                          await selectedTestsForAction();
+                        if (!allLinked && tests.length === 0) return;
                         // Clear the ticks only once the run has started, so the
                         // bar and its spinner stay up during the wait. A failed
                         // run keeps the selection so it can be retried.
-                        void launchTestRun(selected, false, "bulk").then(
-                          (taskId) => {
-                            if (taskId) setSelectedTestUuids(new Set());
-                          },
+                        const taskId = await launchTestRun(
+                          tests,
+                          allLinked,
+                          "bulk",
                         );
+                        if (taskId) {
+                          setSelectedTestUuids(new Set());
+                          setSelectAllMatching(false);
+                        }
                       }}
                       disabled={startingRun !== null}
                       aria-busy={startingRun === "bulk"}
@@ -2314,135 +1967,179 @@ export function TestsTabContent({
               </div>
             )}
 
-            {/* Tests Table */}
-            {filteredAgentTests.length === 0 ? (
-              <div className="flex-1 border border-border rounded-xl p-6 md:p-12 flex flex-col items-center justify-center bg-muted/20">
-                <p className="text-sm md:text-base text-muted-foreground">
-                  No tests match your search
-                </p>
-              </div>
-            ) : (
-              <>
-                {/* Desktop Table */}
-                <div className="hidden md:block border border-border rounded-xl overflow-hidden">
-                  {/* The list scrolls on its own so the search, filters, and
+            <div className="space-y-1 pt-1">
+              <ServerPaginatedListBar
+                total={agentTestsTotal}
+                offset={testsOffset}
+                loadedCount={agentTests.length}
+                pageSize={pageSize}
+                onPageSizeChange={setPageSize}
+                currentPage={testsCurrentPage}
+                pageCount={testsPageCount}
+                onPrev={prevTestsPage}
+                onNext={nextTestsPage}
+                prevDisabled={!hasPrevTestsPage || agentTestsLoading}
+                nextDisabled={!hasNextTestsPage || agentTestsLoading}
+                itemNoun="test"
+              />
+
+              {/* Tests Table */}
+              {agentTests.length === 0 ? (
+                <div className="flex-1 border border-border rounded-xl p-6 md:p-12 flex flex-col items-center justify-center bg-muted/20">
+                  <p className="text-sm md:text-base text-muted-foreground">
+                    {loadedTestsSearch || typeFilter !== "all"
+                      ? "No tests match your search"
+                      : "No tests attached"}
+                  </p>
+                </div>
+              ) : (
+                <>
+                  {/* Desktop Table */}
+                  <div className="hidden md:block border border-border rounded-xl overflow-hidden">
+                    {/* The list scrolls on its own so the search, filters, and
                       surrounding page chrome stay in place for long test
                       lists; the header is pinned to the top via `sticky` and
                       given an opaque background so rows don't show through. */}
-                  <div className="overflow-y-auto max-h-[60vh]">
-                    {/* Table Header */}
-                    <div className="grid grid-cols-[40px_minmax(0,1fr)_120px_auto_auto_auto] gap-4 px-4 py-2 border-b border-border bg-background sticky top-0 z-10">
-                      <div className="flex items-center">
-                        <button
-                          type="button"
-                          onClick={toggleSelectAll}
-                          className="cursor-pointer"
-                          title="Select all"
-                        >
-                          <TestCheckbox
-                            checked={
-                              selectedTestUuids.size ===
-                                filteredAgentTests.length &&
-                              filteredAgentTests.length > 0
-                            }
-                            hoverBorder
-                          />
-                        </button>
-                      </div>
-                      <div className="text-sm font-medium text-muted-foreground">
-                        Name
-                      </div>
-                      <div className="text-sm font-medium text-muted-foreground">
-                        Type
-                      </div>
-                      <div className="w-8"></div>
-                      <div className="w-8"></div>
-                      <div className="w-8"></div>
-                    </div>
-                    {/* Table Body */}
-                    {filteredAgentTests.map((test) => (
-                      <div
-                        key={test.uuid}
-                        onClick={() => openEditTest(test.uuid)}
-                        className="grid grid-cols-[40px_minmax(0,1fr)_120px_auto_auto_auto] gap-4 px-4 py-2 border-b border-border last:border-b-0 hover:bg-muted/20 transition-colors cursor-pointer items-center"
-                      >
-                        {/* Checkbox */}
+                    <div className="overflow-y-auto max-h-[60vh]">
+                      {/* Table Header */}
+                      <div className="grid grid-cols-[40px_minmax(0,2fr)_minmax(0,1fr)_32px_32px_32px] gap-4 px-4 py-2 border-b border-border bg-background sticky top-0 z-10">
                         <div className="flex items-center">
                           <button
                             type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              toggleTestSelection(test.uuid);
-                            }}
+                            onClick={toggleSelectAll}
                             className="cursor-pointer"
-                            title="Select test"
+                            title="Select all"
                           >
                             <TestCheckbox
-                              checked={selectedTestUuids.has(test.uuid)}
+                              checked={
+                                selectedTestUuids.size === agentTests.length &&
+                                agentTests.length > 0
+                              }
                               hoverBorder
                             />
                           </button>
                         </div>
-                        {/* Name Column */}
-                        <div className="flex items-center min-w-0">
-                          <span className="text-sm font-medium text-foreground overflow-x-auto whitespace-nowrap">
-                            {test.name}
-                          </span>
+                        <div className="text-sm font-medium text-muted-foreground">
+                          Name
                         </div>
-                        {/* Type Column with Icon */}
-                        <div className="flex items-center gap-2">
-                          {test.type === "tool_call" ? (
-                            <svg
-                              className="w-4 h-4 text-muted-foreground flex-shrink-0"
-                              fill="none"
-                              viewBox="0 0 24 24"
-                              stroke="currentColor"
-                              strokeWidth={1.5}
-                            >
-                              <path
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                                d="M11.42 15.17L17.25 21A2.652 2.652 0 0021 17.25l-5.877-5.877M11.42 15.17l2.496-3.03c.317-.384.74-.626 1.208-.766M11.42 15.17l-4.655 5.653a2.548 2.548 0 11-3.586-3.586l6.837-5.63m5.108-.233c.55-.164 1.163-.188 1.743-.14a4.5 4.5 0 004.486-6.336l-3.276 3.277a3.004 3.004 0 01-2.25-2.25l3.276-3.276a4.5 4.5 0 00-6.336 4.486c.091 1.076-.071 2.264-.904 2.95l-.102.085m-1.745 1.437L5.909 7.5H4.5L2.25 3.75l1.5-1.5L7.5 4.5v1.409l4.26 4.26m-1.745 1.437l1.745-1.437m6.615 8.206L15.75 15.75M4.867 19.125h.008v.008h-.008v-.008z"
-                              />
-                            </svg>
-                          ) : (
-                            <svg
-                              className="w-4 h-4 text-muted-foreground flex-shrink-0"
-                              fill="none"
-                              viewBox="0 0 24 24"
-                              stroke="currentColor"
-                              strokeWidth={1.5}
-                            >
-                              <path
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                                d="M12 6v6h4.5m4.5 0a9 9 0 11-18 0 9 9 0 0118 0z"
-                              />
-                            </svg>
-                          )}
-                          <span className="text-sm text-muted-foreground">
-                            {testTypeLabel(test.type)}
-                          </span>
+                        <div className="text-sm font-medium text-muted-foreground">
+                          Type
                         </div>
-                        {/* Run Button */}
-                        <div className="flex items-center">
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void launchTestRun([test], false, test.uuid);
-                            }}
-                            disabled={startingRun !== null}
-                            aria-busy={startingRun === test.uuid}
-                            className={`w-8 h-8 flex items-center justify-center rounded-md text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors disabled:opacity-50 ${
-                              startingRun !== null
-                                ? "cursor-not-allowed"
-                                : "cursor-pointer"
-                            }`}
-                            title="Run test"
-                          >
-                            {startingRun === test.uuid ? (
-                              <SpinnerIcon className="w-4 h-4 animate-spin" />
+                        <div className="w-8"></div>
+                        <div className="w-8"></div>
+                        <div className="w-8"></div>
+                      </div>
+                      {/* Table Body */}
+                      {agentTests.map((test) => (
+                        <div
+                          key={test.uuid}
+                          onClick={() => openEditTest(test.uuid)}
+                          className="grid grid-cols-[40px_minmax(0,2fr)_minmax(0,1fr)_32px_32px_32px] gap-4 px-4 py-2 border-b border-border last:border-b-0 hover:bg-muted/20 transition-colors cursor-pointer items-center"
+                        >
+                          {/* Checkbox */}
+                          <div className="flex items-center">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleTestSelection(test.uuid);
+                              }}
+                              className="cursor-pointer"
+                              title="Select test"
+                            >
+                              <TestCheckbox
+                                checked={selectedTestUuids.has(test.uuid)}
+                                hoverBorder
+                              />
+                            </button>
+                          </div>
+                          {/* Name Column */}
+                          <div className="flex items-center min-w-0">
+                            <span className="text-sm font-medium text-foreground overflow-x-auto whitespace-nowrap">
+                              {test.name}
+                            </span>
+                          </div>
+                          {/* Type Column with Icon */}
+                          <div className="flex items-center gap-2">
+                            {test.type === "tool_call" ? (
+                              <svg
+                                className="w-4 h-4 text-muted-foreground flex-shrink-0"
+                                fill="none"
+                                viewBox="0 0 24 24"
+                                stroke="currentColor"
+                                strokeWidth={1.5}
+                              >
+                                <path
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                  d="M11.42 15.17L17.25 21A2.652 2.652 0 0021 17.25l-5.877-5.877M11.42 15.17l2.496-3.03c.317-.384.74-.626 1.208-.766M11.42 15.17l-4.655 5.653a2.548 2.548 0 11-3.586-3.586l6.837-5.63m5.108-.233c.55-.164 1.163-.188 1.743-.14a4.5 4.5 0 004.486-6.336l-3.276 3.277a3.004 3.004 0 01-2.25-2.25l3.276-3.276a4.5 4.5 0 00-6.336 4.486c.091 1.076-.071 2.264-.904 2.95l-.102.085m-1.745 1.437L5.909 7.5H4.5L2.25 3.75l1.5-1.5L7.5 4.5v1.409l4.26 4.26m-1.745 1.437l1.745-1.437m6.615 8.206L15.75 15.75M4.867 19.125h.008v.008h-.008v-.008z"
+                                />
+                              </svg>
                             ) : (
+                              <svg
+                                className="w-4 h-4 text-muted-foreground flex-shrink-0"
+                                fill="none"
+                                viewBox="0 0 24 24"
+                                stroke="currentColor"
+                                strokeWidth={1.5}
+                              >
+                                <path
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                  d="M12 6v6h4.5m4.5 0a9 9 0 11-18 0 9 9 0 0118 0z"
+                                />
+                              </svg>
+                            )}
+                            <span className="text-sm text-muted-foreground">
+                              {testTypeLabel(test.type)}
+                            </span>
+                          </div>
+                          {/* Run Button */}
+                          <div className="flex items-center">
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void launchTestRun([test], false, test.uuid);
+                              }}
+                              disabled={startingRun !== null}
+                              aria-busy={startingRun === test.uuid}
+                              className={`w-8 h-8 flex items-center justify-center rounded-md text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors disabled:opacity-50 ${
+                                startingRun !== null
+                                  ? "cursor-not-allowed"
+                                  : "cursor-pointer"
+                              }`}
+                              title="Run test"
+                            >
+                              {startingRun === test.uuid ? (
+                                <SpinnerIcon className="w-4 h-4 animate-spin" />
+                              ) : (
+                                <svg
+                                  className="w-4 h-4"
+                                  fill="none"
+                                  viewBox="0 0 24 24"
+                                  stroke="currentColor"
+                                  strokeWidth={1.5}
+                                >
+                                  <path
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                    d="M5.25 5.653c0-.856.917-1.398 1.667-.986l11.54 6.348a1.125 1.125 0 010 1.971l-11.54 6.347a1.125 1.125 0 01-1.667-.986V5.653z"
+                                  />
+                                </svg>
+                              )}
+                            </button>
+                          </div>
+                          {/* Duplicate Button — opens the create dialog pre-filled
+                          from this test; nothing is saved until submit. */}
+                          <div className="flex items-center">
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openDuplicateTest(test);
+                              }}
+                              className="w-8 h-8 flex items-center justify-center rounded-md text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors cursor-pointer"
+                              title="Duplicate test"
+                            >
                               <svg
                                 className="w-4 h-4"
                                 fill="none"
@@ -2453,188 +2150,160 @@ export function TestsTabContent({
                                 <path
                                   strokeLinecap="round"
                                   strokeLinejoin="round"
-                                  d="M5.25 5.653c0-.856.917-1.398 1.667-.986l11.54 6.348a1.125 1.125 0 010 1.971l-11.54 6.347a1.125 1.125 0 01-1.667-.986V5.653z"
+                                  d="M15.75 17.25v3.375c0 .621-.504 1.125-1.125 1.125h-9.75a1.125 1.125 0 01-1.125-1.125V7.875c0-.621.504-1.125 1.125-1.125H6.75a9.06 9.06 0 011.5.124m7.5 10.376h3.375c.621 0 1.125-.504 1.125-1.125V11.25c0-4.46-3.243-8.161-7.5-8.876a9.06 9.06 0 00-1.5-.124H9.375c-.621 0-1.125.504-1.125 1.125v3.5m7.5 10.375H9.375a1.125 1.125 0 01-1.125-1.125v-9.25m12 6.625v-1.875a3.375 3.375 0 00-3.375-3.375h-1.5a1.125 1.125 0 01-1.125-1.125v-1.5a3.375 3.375 0 00-3.375-3.375H9.75"
                                 />
                               </svg>
-                            )}
-                          </button>
-                        </div>
-                        {/* Duplicate Button — opens the create dialog pre-filled
-                          from this test; nothing is saved until submit. */}
-                        <div className="flex items-center">
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              openDuplicateTest(test);
-                            }}
-                            className="w-8 h-8 flex items-center justify-center rounded-md text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors cursor-pointer"
-                            title="Duplicate test"
-                          >
-                            <svg
-                              className="w-4 h-4"
-                              fill="none"
-                              viewBox="0 0 24 24"
-                              stroke="currentColor"
-                              strokeWidth={1.5}
+                            </button>
+                          </div>
+                          {/* Delete Button — deletes the test from the
+                          workspace, not just off this agent. */}
+                          <div className="flex items-center">
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openDeleteDialog(test);
+                              }}
+                              className="w-8 h-8 flex items-center justify-center rounded-md text-muted-foreground hover:text-red-500 hover:bg-red-500/10 transition-colors cursor-pointer"
+                              title="Delete test"
                             >
-                              <path
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                                d="M15.75 17.25v3.375c0 .621-.504 1.125-1.125 1.125h-9.75a1.125 1.125 0 01-1.125-1.125V7.875c0-.621.504-1.125 1.125-1.125H6.75a9.06 9.06 0 011.5.124m7.5 10.376h3.375c.621 0 1.125-.504 1.125-1.125V11.25c0-4.46-3.243-8.161-7.5-8.876a9.06 9.06 0 00-1.5-.124H9.375c-.621 0-1.125.504-1.125 1.125v3.5m7.5 10.375H9.375a1.125 1.125 0 01-1.125-1.125v-9.25m12 6.625v-1.875a3.375 3.375 0 00-3.375-3.375h-1.5a1.125 1.125 0 01-1.125-1.125v-1.5a3.375 3.375 0 00-3.375-3.375H9.75"
-                              />
-                            </svg>
-                          </button>
+                              <svg
+                                className="w-4 h-4"
+                                fill="none"
+                                viewBox="0 0 24 24"
+                                stroke="currentColor"
+                                strokeWidth={1.5}
+                              >
+                                <path
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                  d="M14.74 9l-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 01-2.244 2.077H8.084a2.25 2.25 0 01-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 00-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 013.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 00-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 00-7.5 0"
+                                />
+                              </svg>
+                            </button>
+                          </div>
                         </div>
-                        {/* Delete Button — opens a dialog whose checkbox upgrades the
-                          remove-from-agent action to a permanent library delete. */}
-                        <div className="flex items-center">
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              openDeleteDialog(test, "remove");
-                            }}
-                            className="w-8 h-8 flex items-center justify-center rounded-md text-muted-foreground hover:text-red-500 hover:bg-red-500/10 transition-colors cursor-pointer"
-                            title="Delete test"
-                          >
-                            <svg
-                              className="w-4 h-4"
-                              fill="none"
-                              viewBox="0 0 24 24"
-                              stroke="currentColor"
-                              strokeWidth={1.5}
+                      ))}
+                    </div>
+                  </div>
+                  {/* Mobile Cards */}
+                  <div className="md:hidden space-y-3 overflow-y-auto max-h-[60vh]">
+                    {agentTests.map((test) => (
+                      <div
+                        key={test.uuid}
+                        onClick={() => openEditTest(test.uuid)}
+                        className="border border-border rounded-xl p-3 bg-background hover:bg-muted/20 transition-colors cursor-pointer"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex items-start gap-2 flex-1 min-w-0">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleTestSelection(test.uuid);
+                              }}
+                              className="mt-0.5 cursor-pointer"
+                              title="Select test"
                             >
-                              <path
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                                d="M14.74 9l-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 01-2.244 2.077H8.084a2.25 2.25 0 01-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 00-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 013.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 00-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 00-7.5 0"
+                              <TestCheckbox
+                                checked={selectedTestUuids.has(test.uuid)}
+                                hoverBorder
                               />
-                            </svg>
-                          </button>
+                            </button>
+                            <div className="flex-1 min-w-0">
+                              <h4 className="text-sm font-medium text-foreground truncate">
+                                {test.name}
+                              </h4>
+                              <p className="text-xs text-muted-foreground mt-1">
+                                {testTypeLabel(test.type)}
+                              </p>
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1 flex-shrink-0">
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void launchTestRun([test], false, test.uuid);
+                              }}
+                              disabled={startingRun !== null}
+                              aria-busy={startingRun === test.uuid}
+                              className={`w-8 h-8 flex items-center justify-center rounded-md text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors disabled:opacity-50 ${
+                                startingRun !== null
+                                  ? "cursor-not-allowed"
+                                  : "cursor-pointer"
+                              }`}
+                              title="Run test"
+                            >
+                              {startingRun === test.uuid ? (
+                                <SpinnerIcon className="w-4 h-4 animate-spin" />
+                              ) : (
+                                <svg
+                                  className="w-4 h-4"
+                                  fill="none"
+                                  viewBox="0 0 24 24"
+                                  stroke="currentColor"
+                                  strokeWidth={1.5}
+                                >
+                                  <path
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                    d="M5.25 5.653c0-.856.917-1.398 1.667-.986l11.54 6.348a1.125 1.125 0 010 1.971l-11.54 6.347a1.125 1.125 0 01-1.667-.986V5.653z"
+                                  />
+                                </svg>
+                              )}
+                            </button>
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openDuplicateTest(test);
+                              }}
+                              className="w-8 h-8 flex items-center justify-center rounded-md text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors cursor-pointer"
+                              title="Duplicate test"
+                            >
+                              <svg
+                                className="w-4 h-4"
+                                fill="none"
+                                viewBox="0 0 24 24"
+                                stroke="currentColor"
+                                strokeWidth={1.5}
+                              >
+                                <path
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                  d="M15.75 17.25v3.375c0 .621-.504 1.125-1.125 1.125h-9.75a1.125 1.125 0 01-1.125-1.125V7.875c0-.621.504-1.125 1.125-1.125H6.75a9.06 9.06 0 011.5.124m7.5 10.376h3.375c.621 0 1.125-.504 1.125-1.125V11.25c0-4.46-3.243-8.161-7.5-8.876a9.06 9.06 0 00-1.5-.124H9.375c-.621 0-1.125.504-1.125 1.125v3.5m7.5 10.375H9.375a1.125 1.125 0 01-1.125-1.125v-9.25m12 6.625v-1.875a3.375 3.375 0 00-3.375-3.375h-1.5a1.125 1.125 0 01-1.125-1.125v-1.5a3.375 3.375 0 00-3.375-3.375H9.75"
+                                />
+                              </svg>
+                            </button>
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openDeleteDialog(test);
+                              }}
+                              className="w-8 h-8 flex items-center justify-center rounded-md text-muted-foreground hover:text-red-500 hover:bg-red-500/10 transition-colors cursor-pointer"
+                              title="Delete test"
+                            >
+                              <svg
+                                className="w-4 h-4"
+                                fill="none"
+                                viewBox="0 0 24 24"
+                                stroke="currentColor"
+                                strokeWidth={1.5}
+                              >
+                                <path
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                  d="M14.74 9l-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 01-2.244 2.077H8.084a2.25 2.25 0 01-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 00-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 013.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 00-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 00-7.5 0"
+                                />
+                              </svg>
+                            </button>
+                          </div>
                         </div>
                       </div>
                     ))}
                   </div>
-                </div>
-                {/* Mobile Cards */}
-                <div className="md:hidden space-y-3 overflow-y-auto max-h-[60vh]">
-                  {filteredAgentTests.map((test) => (
-                    <div
-                      key={test.uuid}
-                      onClick={() => openEditTest(test.uuid)}
-                      className="border border-border rounded-xl p-3 bg-background hover:bg-muted/20 transition-colors cursor-pointer"
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="flex items-start gap-2 flex-1 min-w-0">
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              toggleTestSelection(test.uuid);
-                            }}
-                            className="mt-0.5 cursor-pointer"
-                            title="Select test"
-                          >
-                            <TestCheckbox
-                              checked={selectedTestUuids.has(test.uuid)}
-                              hoverBorder
-                            />
-                          </button>
-                          <div className="flex-1 min-w-0">
-                            <h4 className="text-sm font-medium text-foreground truncate">
-                              {test.name}
-                            </h4>
-                            <p className="text-xs text-muted-foreground mt-1">
-                              {testTypeLabel(test.type)}
-                            </p>
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-1 flex-shrink-0">
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void launchTestRun([test], false, test.uuid);
-                            }}
-                            disabled={startingRun !== null}
-                            aria-busy={startingRun === test.uuid}
-                            className={`w-8 h-8 flex items-center justify-center rounded-md text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors disabled:opacity-50 ${
-                              startingRun !== null
-                                ? "cursor-not-allowed"
-                                : "cursor-pointer"
-                            }`}
-                            title="Run test"
-                          >
-                            {startingRun === test.uuid ? (
-                              <SpinnerIcon className="w-4 h-4 animate-spin" />
-                            ) : (
-                              <svg
-                                className="w-4 h-4"
-                                fill="none"
-                                viewBox="0 0 24 24"
-                                stroke="currentColor"
-                                strokeWidth={1.5}
-                              >
-                                <path
-                                  strokeLinecap="round"
-                                  strokeLinejoin="round"
-                                  d="M5.25 5.653c0-.856.917-1.398 1.667-.986l11.54 6.348a1.125 1.125 0 010 1.971l-11.54 6.347a1.125 1.125 0 01-1.667-.986V5.653z"
-                                />
-                              </svg>
-                            )}
-                          </button>
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              openDuplicateTest(test);
-                            }}
-                            className="w-8 h-8 flex items-center justify-center rounded-md text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors cursor-pointer"
-                            title="Duplicate test"
-                          >
-                            <svg
-                              className="w-4 h-4"
-                              fill="none"
-                              viewBox="0 0 24 24"
-                              stroke="currentColor"
-                              strokeWidth={1.5}
-                            >
-                              <path
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                                d="M15.75 17.25v3.375c0 .621-.504 1.125-1.125 1.125h-9.75a1.125 1.125 0 01-1.125-1.125V7.875c0-.621.504-1.125 1.125-1.125H6.75a9.06 9.06 0 011.5.124m7.5 10.376h3.375c.621 0 1.125-.504 1.125-1.125V11.25c0-4.46-3.243-8.161-7.5-8.876a9.06 9.06 0 00-1.5-.124H9.375c-.621 0-1.125.504-1.125 1.125v3.5m7.5 10.375H9.375a1.125 1.125 0 01-1.125-1.125v-9.25m12 6.625v-1.875a3.375 3.375 0 00-3.375-3.375h-1.5a1.125 1.125 0 01-1.125-1.125v-1.5a3.375 3.375 0 00-3.375-3.375H9.75"
-                              />
-                            </svg>
-                          </button>
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              openDeleteDialog(test, "remove");
-                            }}
-                            className="w-8 h-8 flex items-center justify-center rounded-md text-muted-foreground hover:text-red-500 hover:bg-red-500/10 transition-colors cursor-pointer"
-                            title="Delete test"
-                          >
-                            <svg
-                              className="w-4 h-4"
-                              fill="none"
-                              viewBox="0 0 24 24"
-                              stroke="currentColor"
-                              strokeWidth={1.5}
-                            >
-                              <path
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                                d="M14.74 9l-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 01-2.244 2.077H8.084a2.25 2.25 0 01-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 00-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 013.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 00-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 00-7.5 0"
-                              />
-                            </svg>
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </>
-            )}
+                </>
+              )}
+            </div>
           </div>
-
-          {pastRunsPanel}
         </div>
       )}
 
@@ -2645,49 +2314,21 @@ export function TestsTabContent({
         }
         onClose={closeDeleteDialog}
         onConfirm={handleRemoveTest}
-        title={
-          deleteMode === "permanent"
-            ? testsToDeleteBulk.length > 0
-              ? "Delete tests permanently"
-              : "Delete test"
-            : testsToDeleteBulk.length > 0
-              ? "Remove tests"
-              : "Remove test"
-        }
+        title={testsToDeleteBulk.length > 0 ? "Delete tests" : "Delete test"}
         message={
-          deleteMode === "permanent"
-            ? testsToDeleteBulk.length > 0
-              ? `Are you sure you want to permanently delete ${testsToDeleteBulk.length} test${testsToDeleteBulk.length > 1 ? "s" : ""} from your library? This will remove them from every agent and cannot be undone.`
-              : `Permanently deleting this test will remove it from every agent that uses it and cannot be undone.`
-            : testsToDeleteBulk.length > 0
-              ? `Are you sure you want to remove ${testsToDeleteBulk.length} test${testsToDeleteBulk.length > 1 ? "s" : ""} from this agent?`
-              : `Are you sure you want to remove this test from this agent? It will stay in your test library and on any other agents that use it.`
+          testsToDeleteBulk.length > 0
+            ? `Are you sure you want to delete ${testsToDeleteBulk.length} test${testsToDeleteBulk.length > 1 ? "s" : ""}? This cannot be undone.`
+            : `Are you sure you want to delete this test? This cannot be undone.`
         }
         // Keep confirmText a single word — the dialog auto-suffixes "ing..." while
         // submitting by stripping a trailing 'e', which only works on one-token labels.
-        confirmText={deleteMode === "permanent" ? "Delete" : "Remove"}
+        confirmText="Delete"
         isDeleting={isDeleting}
         extraContent={
-          // Checkbox only on single-test deletes. Bulk deletes still pick their
-          // mode from the two top-bar buttons.
-          testToDelete && testsToDeleteBulk.length === 0 ? (
-            <label className="flex items-start gap-2.5 rounded-md border border-red-500/30 bg-red-500/5 px-3 py-2.5 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={deleteMode === "permanent"}
-                onChange={(e) =>
-                  setDeleteMode(e.target.checked ? "permanent" : "remove")
-                }
-                disabled={isDeleting}
-                className="mt-0.5 w-4 h-4 accent-red-600 cursor-pointer flex-shrink-0 disabled:cursor-not-allowed"
-              />
-              <span className="text-sm text-foreground">
-                Also delete this test permanently from my test library
-                <span className="block text-xs text-muted-foreground mt-0.5">
-                  Removes the test from every agent that uses it
-                </span>
-              </span>
-            </label>
+          deleteError ? (
+            <p role="alert" className="text-sm text-red-600 dark:text-red-400">
+              {deleteError}
+            </p>
           ) : null
         }
       />
@@ -2698,6 +2339,7 @@ export function TestsTabContent({
           editingTestUuid is set), submits via PUT /tests/{uuid}. */}
       {createDialogOpen && (
         <AddTestDialog
+          agentUuid={agentUuid}
           isOpen={createDialogOpen}
           onClose={() => {
             setCreateDialogOpen(false);
@@ -2722,6 +2364,7 @@ export function TestsTabContent({
           agentDefaultInputs={agentDefaultInputs}
           agentDefaultInputTypes={agentDefaultInputTypes}
           agentEvaluatorsPending={!agentEvaluatorsLoaded}
+          agentNature={agentNature}
           showRunAfterSave={!isConnectionUnverified}
           onRun={() => {
             // Run the already-saved version of the test being edited (the
@@ -2742,13 +2385,13 @@ export function TestsTabContent({
 
       {/* Shown on top of the still-open AddTestDialog after a successful save.
           The test is already persisted; this only asks about agent defaults. */}
-      {agentDefaultsPrompt && agentDefaultsPrompt.length > 0 && (
+      {agentDefaults.prompt && agentDefaults.prompt.length > 0 && (
         <AgentDefaultsPromptDialog
-          evaluators={agentDefaultsPrompt}
-          isSaving={isAttachingDefaults}
-          error={agentDefaultsError}
-          onDismiss={dismissAgentDefaultsPrompt}
-          onConfirm={confirmAddAgentDefaults}
+          evaluators={agentDefaults.prompt}
+          isSaving={agentDefaults.isSaving}
+          error={agentDefaults.error}
+          onDismiss={agentDefaults.dismiss}
+          onConfirm={agentDefaults.confirm}
         />
       )}
 
@@ -2758,9 +2401,11 @@ export function TestsTabContent({
         isOpen={bulkUploadOpen}
         onClose={() => setBulkUploadOpen(false)}
         onSuccess={() => {
-          fetchAgentTests();
+          // Uploaded tests are at the top of the list.
+          void showFirstTestsPage();
         }}
         lockedAgentUuid={agentUuid}
+        agentNature={agentNature}
       />
 
       {/* Test Runner Dialog — one instance for both a just-started run and a
@@ -2768,18 +2413,11 @@ export function TestsTabContent({
       {openTestRunId && (
         <TestRunnerDialog
           isOpen
-          onClose={() => setOpenTestRunId(null)}
+          onClose={closeTestRun}
           agentUuid={agentUuid}
           agentName={agentName}
           taskId={openTestRunId}
-          onNewRun={(taskId, testUuids) => {
-            const uuids = new Set(testUuids);
-            addOptimisticTestRun(
-              taskId,
-              agentTests.filter((t) => uuids.has(t.uuid)),
-            );
-            setOpenTestRunId(taskId);
-          }}
+          onNewRun={(taskId) => openTestRun(taskId)}
         />
       )}
 
@@ -2790,7 +2428,6 @@ export function TestsTabContent({
         <VerifyConnectionDialog
           isOpen
           agentUuid={agentUuid}
-          agentName={agentName}
           onClose={() => setPendingRun(null)}
           onVerified={() => {
             const p = pendingRun;
@@ -2805,37 +2442,58 @@ export function TestsTabContent({
         />
       )}
 
-      {/* Benchmark Dialog */}
-      <BenchmarkDialog
-        isOpen={benchmarkDialogOpen}
-        onClose={() => {
-          setBenchmarkDialogOpen(false);
-          setBenchmarkTestSubset(null);
+      {/* Confirm before starting a run of every linked test. */}
+      <ConfirmDialog
+        isOpen={runAllConfirmOpen}
+        onClose={() => setRunAllConfirmOpen(false)}
+        onConfirm={() => {
+          setRunAllConfirmOpen(false);
+          void launchTestRun(agentTests, true, "all");
         }}
-        agentUuid={agentUuid}
-        agentName={agentName}
-        tests={benchmarkTestSubset ?? agentTests}
-        onBenchmarkCreated={handleBenchmarkCreated}
-        agentType={agentType}
-        benchmarkModelsVerified={benchmarkModelsVerified}
-        benchmarkProvider={benchmarkProvider}
+        title="Run every test on this agent"
+        message={`${
+          isConnectionUnverified
+            ? "Your agent's connection is checked first. Once it works, this"
+            : "This"
+        } will start the evaluation on ${linkedTestsTotal} ${linkedTestsTotal === 1 ? "test" : "tests"}. Each test calls your agent, evaluates its response against the evaluation criteria and reports the metrics.`}
+        confirmText="Start the run"
       />
 
-      {/* View Past Benchmark Results Dialog */}
-      {selectedPastRun && selectedPastRun.type === "llm-benchmark" && (
-        <BenchmarkResultsDialog
-          isOpen={viewingBenchmarkResults}
+      {/* Provider question, shown when Compare models is used on an agent that
+          has benchmarking turned off. Saving it opens the benchmark dialog. */}
+      <EnableBenchmarkDialog
+        isOpen={enableBenchmarkOpen}
+        onClose={() => {
+          setEnableBenchmarkOpen(false);
+          setBenchmarkTests([]);
+        }}
+        currentProvider={benchmarkProvider}
+        onConfirm={async (provider) => {
+          await onEnableBenchmark?.(provider);
+          setEnableBenchmarkOpen(false);
+          setBenchmarkDialogOpen(true);
+        }}
+      />
+
+      {/* Benchmark Dialog. Rendered only while it is open, so every open starts
+          from scratch: the models picked and the checks that failed last time
+          belong to that window, not to the next one. */}
+      {benchmarkDialogOpen && (
+        <BenchmarkDialog
+          isOpen
           onClose={() => {
-            setViewingBenchmarkResults(false);
-            setSelectedPastRun(null);
+            setBenchmarkDialogOpen(false);
+            setBenchmarkTests([]);
           }}
           agentUuid={agentUuid}
           agentName={agentName}
-          testUuids={[]}
-          testNames={[]}
-          models={[]}
-          taskId={selectedPastRun.uuid}
-          onRerun={handleRerunBenchmark}
+          agentNature={agentNature}
+          tests={benchmarkTests}
+          totalTests={linkedTestsTotal}
+          onBenchmarkCreated={() => onRunStarted?.()}
+          agentType={agentType}
+          benchmarkModelsVerified={benchmarkModelsVerified}
+          benchmarkProvider={benchmarkProvider}
         />
       )}
 
@@ -2845,7 +2503,7 @@ export function TestsTabContent({
         config={benchmarkRerun.config}
         rerunKey={benchmarkRerun.key}
         onClose={benchmarkRerun.clear}
-        onBenchmarkCreated={(taskId) => handleBenchmarkCreated(taskId)}
+        onBenchmarkCreated={() => onRunStarted?.()}
         onRerun={benchmarkRerun.start}
       />
     </div>

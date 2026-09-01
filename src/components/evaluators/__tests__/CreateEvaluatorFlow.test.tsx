@@ -1,3 +1,4 @@
+import React from "react";
 import { render, screen, setupUser, waitFor } from "@/test-utils";
 import { CreateEvaluatorFlow } from "../CreateEvaluatorFlow";
 
@@ -27,13 +28,31 @@ jest.mock("../CreateEvaluatorSidebar", () => ({
     isOpen,
     onCreate,
     onClose,
+    evaluatorName,
+    setEvaluatorName,
+    systemPrompt,
+    createNameError,
+    nameInputRef,
   }: {
     isOpen: boolean;
     onCreate: () => void;
     onClose: () => void;
+    evaluatorName: string;
+    setEvaluatorName: (value: string) => void;
+    systemPrompt: string;
+    createNameError: string | null;
+    nameInputRef?: React.RefObject<HTMLInputElement | null>;
   }) =>
     isOpen ? (
       <div data-testid="create-sidebar">
+        <span data-testid="prompt-field">{systemPrompt}</span>
+        <input
+          aria-label="Name"
+          ref={nameInputRef}
+          value={evaluatorName}
+          onChange={(e) => setEvaluatorName(e.target.value)}
+        />
+        {createNameError ? <span>{createNameError}</span> : null}
         <button type="button" onClick={onCreate}>
           Submit create
         </button>
@@ -109,10 +128,12 @@ describe("CreateEvaluatorFlow", () => {
       />,
     );
 
-    expect(screen.getByText("LLM reply")).toBeInTheDocument();
-    expect(screen.getByText("Full conversation")).toBeInTheDocument();
+    // Both kinds on offer sit inside a conversation, so text or voice and the
+    // conversation question both have one possible answer and are not asked.
+    expect(screen.getByText("A single reply")).toBeInTheDocument();
+    expect(screen.getByText("The whole conversation")).toBeInTheDocument();
     expect(screen.queryByText("Speech to Text")).not.toBeInTheDocument();
-    expect(screen.queryByText("Conversation")).not.toBeInTheDocument();
+    expect(screen.queryByText("Voice")).not.toBeInTheDocument();
   });
 
   it("closes the flow when the picker is cancelled before the sidebar opens", async () => {
@@ -133,7 +154,7 @@ describe("CreateEvaluatorFlow", () => {
     expect(onClose).toHaveBeenCalled();
   });
 
-  it("creates an evaluator after choosing a use case", async () => {
+  it("skips the use-case step when only one use case is on offer", async () => {
     const user = setupUser();
     const onCreated = jest.fn();
     const onClose = jest.fn();
@@ -149,10 +170,17 @@ describe("CreateEvaluatorFlow", () => {
       />,
     );
 
-    await user.click(screen.getByText("LLM reply"));
-    await user.click(screen.getByText("Continue"));
+    // One use case means there is nothing to ask: the form opens straight away.
+    expect(
+      screen.queryByText("What is this evaluator for?"),
+    ).not.toBeInTheDocument();
     expect(await screen.findByTestId("create-sidebar")).toBeInTheDocument();
 
+    // Nothing is created until the reader names it.
+    await user.click(screen.getByText("Submit create"));
+    expect(onCreated).not.toHaveBeenCalled();
+
+    await user.type(screen.getByLabelText("Name"), "Refund policy");
     await user.click(screen.getByText("Submit create"));
 
     await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
@@ -162,5 +190,50 @@ describe("CreateEvaluatorFlow", () => {
       evaluator_type: "llm",
     });
     expect(onClose).toHaveBeenCalled();
+  });
+
+  it("leaves the name empty for the reader to fill in", async () => {
+    render(
+      <CreateEvaluatorFlow
+        open
+        onClose={jest.fn()}
+        existingEvaluators={[]}
+        onCreated={jest.fn()}
+        useCaseGroups={["conversation"]}
+        useCaseTypes={["llm"]}
+      />,
+    );
+
+    // The judge prompt is still filled in from the default for this use case.
+    await waitFor(() =>
+      expect(screen.getByTestId("prompt-field")).toHaveTextContent(
+        "Judge the reply",
+      ),
+    );
+    // The name the backend suggests is not put in the box.
+    expect(screen.getByLabelText("Name")).toHaveValue("");
+  });
+
+  it("says the name is needed and puts the cursor back on the box", async () => {
+    const user = setupUser();
+    const onCreated = jest.fn();
+
+    render(
+      <CreateEvaluatorFlow
+        open
+        onClose={jest.fn()}
+        existingEvaluators={[]}
+        onCreated={onCreated}
+        useCaseGroups={["conversation"]}
+        useCaseTypes={["llm"]}
+      />,
+    );
+
+    expect(await screen.findByTestId("create-sidebar")).toBeInTheDocument();
+    await user.click(screen.getByText("Submit create"));
+
+    expect(await screen.findByText("Name is required")).toBeInTheDocument();
+    expect(screen.getByLabelText("Name")).toHaveFocus();
+    expect(onCreated).not.toHaveBeenCalled();
   });
 });

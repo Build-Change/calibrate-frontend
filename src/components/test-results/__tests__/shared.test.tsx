@@ -1,5 +1,5 @@
 import React from "react";
-import { render, screen, setupUser, within } from "@/test-utils";
+import { render, screen, setupUser, within, fireEvent } from "@/test-utils";
 import {
   StatusIcon,
   LabellingRowCheckbox,
@@ -11,6 +11,7 @@ import {
   TestDetailView,
   EmptyStateView,
   EvaluationCriteriaPanel,
+  ResizeHandle,
   scrollRowByPage,
   isTypingTarget,
   ResultPager,
@@ -74,13 +75,24 @@ describe("SmallStatusBadge", () => {
 
 describe("normalizeToolCall", () => {
   it("returns a default shape for non-object input", () => {
-    expect(normalizeToolCall(null)).toEqual({ toolName: "Unknown tool", args: {} });
-    expect(normalizeToolCall(undefined)).toEqual({ toolName: "Unknown tool", args: {} });
-    expect(normalizeToolCall("x")).toEqual({ toolName: "Unknown tool", args: {} });
+    expect(normalizeToolCall(null)).toEqual({
+      toolName: "Unknown tool",
+      args: {},
+    });
+    expect(normalizeToolCall(undefined)).toEqual({
+      toolName: "Unknown tool",
+      args: {},
+    });
+    expect(normalizeToolCall("x")).toEqual({
+      toolName: "Unknown tool",
+      args: {},
+    });
   });
 
   it("reads `tool` as a plain string plus `arguments`", () => {
-    expect(normalizeToolCall({ tool: "search", arguments: { q: "hi" } })).toEqual({
+    expect(
+      normalizeToolCall({ tool: "search", arguments: { q: "hi" } }),
+    ).toEqual({
       toolName: "search",
       args: { q: "hi" },
       output: undefined,
@@ -108,12 +120,19 @@ describe("normalizeToolCall", () => {
   });
 
   it("falls back to Unknown tool when no name shape matches", () => {
-    expect(normalizeToolCall({})).toEqual({ toolName: "Unknown tool", args: {}, output: undefined });
+    expect(normalizeToolCall({})).toEqual({
+      toolName: "Unknown tool",
+      args: {},
+      output: undefined,
+    });
   });
 
   it("parses a JSON-string `arguments` payload", () => {
     expect(
-      normalizeToolCall({ tool: "search", arguments: JSON.stringify({ q: "hi" }) }),
+      normalizeToolCall({
+        tool: "search",
+        arguments: JSON.stringify({ q: "hi" }),
+      }),
     ).toEqual({ toolName: "search", args: { q: "hi" }, output: undefined });
   });
 
@@ -124,14 +143,18 @@ describe("normalizeToolCall", () => {
   });
 
   it("ignores array-shaped arguments", () => {
-    expect(
-      normalizeToolCall({ tool: "search", arguments: [1, 2, 3] }),
-    ).toEqual({ toolName: "search", args: {}, output: undefined });
+    expect(normalizeToolCall({ tool: "search", arguments: [1, 2, 3] })).toEqual(
+      { toolName: "search", args: {}, output: undefined },
+    );
   });
 
   it("carries through a defined, non-null output", () => {
     expect(
-      normalizeToolCall({ tool: "search", arguments: {}, output: { ok: true } }),
+      normalizeToolCall({
+        tool: "search",
+        arguments: {},
+        output: { ok: true },
+      }),
     ).toEqual({ toolName: "search", args: {}, output: { ok: true } });
   });
 
@@ -159,7 +182,9 @@ describe("ToolCallCard", () => {
   });
 
   it("filters out the `headers` param", () => {
-    render(<ToolCallCard toolName="search" args={{ headers: { a: 1 }, q: "x" }} />);
+    render(
+      <ToolCallCard toolName="search" args={{ headers: { a: 1 }, q: "x" }} />,
+    );
     expect(screen.queryByText("headers")).not.toBeInTheDocument();
     expect(screen.getByText("q")).toBeInTheDocument();
   });
@@ -172,9 +197,9 @@ describe("ToolCallCard", () => {
 
   it("renders a plain-string multi-line output as monospace", () => {
     render(<ToolCallCard toolName="search" args={{}} output={"a\nb"} />);
-    expect(
-      screen.getByText((_, el) => el?.textContent === "a\nb"),
-    ).toHaveClass("font-mono");
+    expect(screen.getByText((_, el) => el?.textContent === "a\nb")).toHaveClass(
+      "font-mono",
+    );
   });
 
   it("renders no params/output section when args and output are both empty", () => {
@@ -194,10 +219,14 @@ describe("ToolCallCard", () => {
         />,
       );
       expect(screen.getByText("destination")).toBeInTheDocument();
-      const toggle = screen.getByRole("button", { name: "Collapse parameters" });
+      const toggle = screen.getByRole("button", {
+        name: "Collapse parameters",
+      });
       await user.click(toggle);
       expect(screen.getByText(/1 parameter hidden/)).toBeInTheDocument();
-      await user.click(screen.getByRole("button", { name: "Expand parameters" }));
+      await user.click(
+        screen.getByRole("button", { name: "Expand parameters" }),
+      );
       expect(screen.getByText("destination")).toBeInTheDocument();
     });
 
@@ -318,13 +347,115 @@ describe("JudgeResultsList", () => {
       { match: true },
     ];
     render(
-      <JudgeResultsList results={results} evaluatorsByUuid={evaluatorsByUuid} />,
+      <JudgeResultsList
+        results={results}
+        evaluatorsByUuid={evaluatorsByUuid}
+      />,
     );
     expect(screen.getByText("Correctness")).toBeInTheDocument();
     expect(screen.getByText("v3")).toBeInTheDocument();
     expect(screen.getByText("Great job")).toBeInTheDocument();
     // Unresolved evaluator uuid falls back to the generic "Evaluator" name.
     expect(screen.getAllByText("Evaluator").length).toBeGreaterThan(0);
+  });
+
+  it("shows the per-option rubric for a binary evaluator's verdict", () => {
+    render(
+      <JudgeResultsList
+        results={[{ evaluator_uuid: "ev-1", match: false }]}
+        evaluatorsByUuid={{
+          "ev-1": {
+            uuid: "ev-1",
+            name: "Correctness",
+            output_type: "binary",
+            output_config: {
+              scale: [
+                { value: true, name: "Yes", description: "Answers fully." },
+                { value: false, name: "No", description: "Misses the date." },
+              ],
+            },
+          },
+        }}
+      />,
+    );
+    expect(screen.getByText("Misses the date.")).toBeInTheDocument();
+    expect(screen.queryByText("Answers fully.")).not.toBeInTheDocument();
+  });
+
+  it("keeps the rubric under a recorded label that renames the local option", () => {
+    render(
+      <JudgeResultsList
+        results={[
+          { evaluator_uuid: "ev-1", match: true, value_name: "Excellent" },
+        ]}
+        evaluatorsByUuid={{
+          "ev-1": {
+            uuid: "ev-1",
+            name: "Correctness",
+            output_type: "binary",
+            output_config: {
+              scale: [
+                { value: true, name: "Good", description: "Local v9 rubric." },
+              ],
+            },
+          },
+        }}
+      />,
+    );
+    // The recorded name wins for the label, but it renames the option
+    // rather than disqualifying its rubric — same resolution
+    // ItemDetailDialog uses for a per-row recorded name.
+    expect(screen.getByText("Excellent")).toBeInTheDocument();
+    expect(screen.getByText("Local v9 rubric.")).toBeInTheDocument();
+  });
+
+  it("keeps the rubric when the recorded label agrees with the local scale", () => {
+    render(
+      <JudgeResultsList
+        results={[{ evaluator_uuid: "ev-1", match: true, value_name: "Good" }]}
+        evaluatorsByUuid={{
+          "ev-1": {
+            uuid: "ev-1",
+            name: "Correctness",
+            output_type: "binary",
+            output_config: {
+              scale: [
+                { value: true, name: "Good", description: "Answers fully." },
+              ],
+            },
+          },
+        }}
+      />,
+    );
+    expect(screen.getByText("Answers fully.")).toBeInTheDocument();
+  });
+
+  it("does not read a rating evaluator's levels as binary labels or rubrics", () => {
+    // A rating row with no score falls back to the binary card. Its scale
+    // encodes levels 1..N, which must not be mistaken for true/false.
+    render(
+      <JudgeResultsList
+        results={[{ evaluator_uuid: "ev-1", match: true }]}
+        evaluatorsByUuid={{
+          "ev-1": {
+            uuid: "ev-1",
+            name: "Helpfulness",
+            output_type: "rating",
+            output_config: {
+              scale: [
+                { value: 1, name: "Bad", description: "Ignores the question." },
+                { value: 2, name: "Good", description: "Answers it fully." },
+              ],
+            },
+          },
+        }}
+      />,
+    );
+    expect(screen.queryByText("Ignores the question.")).not.toBeInTheDocument();
+    expect(screen.queryByText("Answers it fully.")).not.toBeInTheDocument();
+    expect(screen.queryByText("Good")).not.toBeInTheDocument();
+    // Falls back to the default binary label instead of the level name.
+    expect(screen.getByText("Correct")).toBeInTheDocument();
   });
 });
 
@@ -353,6 +484,17 @@ describe("formatTurnTimestamp", () => {
   });
 });
 
+describe("ResizeHandle", () => {
+  it("labels itself as a vertical separator and fires the drag handler", async () => {
+    const onMouseDown = jest.fn();
+    render(<ResizeHandle onMouseDown={onMouseDown} label="Resize test list" />);
+    const handle = screen.getByRole("separator", { name: "Resize test list" });
+    expect(handle).toHaveAttribute("aria-orientation", "vertical");
+    fireEvent.mouseDown(handle);
+    expect(onMouseDown).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("EmptyStateView", () => {
   it("renders the given message", () => {
     render(<EmptyStateView message="Nothing here" />);
@@ -362,7 +504,17 @@ describe("EmptyStateView", () => {
 
 describe("scrollRowByPage", () => {
   function makeRect(top: number, height: number) {
-    return { top, height, bottom: top + height, left: 0, right: 0, width: 0, x: 0, y: 0, toJSON() {} } as DOMRect;
+    return {
+      top,
+      height,
+      bottom: top + height,
+      left: 0,
+      right: 0,
+      width: 0,
+      x: 0,
+      y: 0,
+      toJSON() {},
+    } as DOMRect;
   }
 
   it("no-ops when container or row is null", () => {
@@ -373,7 +525,10 @@ describe("scrollRowByPage", () => {
 
   it("scrolls down when the row is below the viewport", () => {
     const container = document.createElement("div");
-    Object.defineProperty(container, "clientHeight", { value: 100, configurable: true });
+    Object.defineProperty(container, "clientHeight", {
+      value: 100,
+      configurable: true,
+    });
     container.scrollTop = 0;
     container.getBoundingClientRect = () => makeRect(0, 100);
     container.scrollTo = jest.fn();
@@ -382,12 +537,18 @@ describe("scrollRowByPage", () => {
     row.getBoundingClientRect = () => makeRect(150, 20);
 
     scrollRowByPage(container, row);
-    expect(container.scrollTo).toHaveBeenCalledWith({ top: 150, behavior: "smooth" });
+    expect(container.scrollTo).toHaveBeenCalledWith({
+      top: 150,
+      behavior: "smooth",
+    });
   });
 
   it("scrolls up when the row is above the viewport", () => {
     const container = document.createElement("div");
-    Object.defineProperty(container, "clientHeight", { value: 100, configurable: true });
+    Object.defineProperty(container, "clientHeight", {
+      value: 100,
+      configurable: true,
+    });
     container.scrollTop = 200;
     container.getBoundingClientRect = () => makeRect(0, 100);
     container.scrollTo = jest.fn();
@@ -402,7 +563,10 @@ describe("scrollRowByPage", () => {
 
   it("does nothing when the row is already fully visible", () => {
     const container = document.createElement("div");
-    Object.defineProperty(container, "clientHeight", { value: 100, configurable: true });
+    Object.defineProperty(container, "clientHeight", {
+      value: 100,
+      configurable: true,
+    });
     container.scrollTop = 0;
     container.getBoundingClientRect = () => makeRect(0, 100);
     container.scrollTo = jest.fn();
@@ -422,10 +586,13 @@ describe("isTypingTarget", () => {
   it("returns false for an element with no tagName", () => {
     expect(isTypingTarget({} as any)).toBe(false);
   });
-  it.each(["INPUT", "TEXTAREA", "SELECT"])("returns true for a %s element", (tag) => {
-    const el = document.createElement(tag.toLowerCase());
-    expect(isTypingTarget(el)).toBe(true);
-  });
+  it.each(["INPUT", "TEXTAREA", "SELECT"])(
+    "returns true for a %s element",
+    (tag) => {
+      const el = document.createElement(tag.toLowerCase());
+      expect(isTypingTarget(el)).toBe(true);
+    },
+  );
   it("returns true for a contentEditable element", () => {
     const el = document.createElement("div");
     Object.defineProperty(el, "isContentEditable", { value: true });
@@ -441,7 +608,12 @@ describe("isTypingTarget", () => {
 describe("ResultPager", () => {
   it("renders nothing when total <= 1", () => {
     const { container } = render(
-      <ResultPager currentIndex={0} total={1} onPrev={jest.fn()} onNext={jest.fn()} />,
+      <ResultPager
+        currentIndex={0}
+        total={1}
+        onPrev={jest.fn()}
+        onNext={jest.fn()}
+      />,
     );
     expect(container).toBeEmptyDOMElement();
   });
@@ -451,7 +623,12 @@ describe("ResultPager", () => {
     const onPrev = jest.fn();
     const onNext = jest.fn();
     render(
-      <ResultPager currentIndex={0} total={3} onPrev={onPrev} onNext={onNext} />,
+      <ResultPager
+        currentIndex={0}
+        total={3}
+        onPrev={onPrev}
+        onNext={onNext}
+      />,
     );
     expect(screen.getByText("1 of 3")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Previous/ })).toBeDisabled();
@@ -464,7 +641,12 @@ describe("ResultPager", () => {
     const user = setupUser();
     const onPrev = jest.fn();
     render(
-      <ResultPager currentIndex={2} total={3} onPrev={onPrev} onNext={jest.fn()} />,
+      <ResultPager
+        currentIndex={2}
+        total={3}
+        onPrev={onPrev}
+        onNext={jest.fn()}
+      />,
     );
     expect(screen.getByRole("button", { name: /Next/ })).toBeDisabled();
     await user.click(screen.getByRole("button", { name: /Previous/ }));
@@ -472,7 +654,14 @@ describe("ResultPager", () => {
   });
 
   it("hides the counter when currentIndex is -1 (not part of the filtered view)", () => {
-    render(<ResultPager currentIndex={-1} total={3} onPrev={jest.fn()} onNext={jest.fn()} />);
+    render(
+      <ResultPager
+        currentIndex={-1}
+        total={3}
+        onPrev={jest.fn()}
+        onNext={jest.fn()}
+      />,
+    );
     expect(screen.queryByText(/of 3/)).not.toBeInTheDocument();
   });
 });
@@ -493,7 +682,11 @@ describe("TestStats", () => {
 
 describe("TestDetailView", () => {
   const baseHistory: TestCaseHistory[] = [
-    { role: "user", content: "Hi there", created_at: "2024-01-01T00:00:00.000Z" },
+    {
+      role: "user",
+      content: "Hi there",
+      created_at: "2024-01-01T00:00:00.000Z",
+    },
     { role: "assistant", content: "Hello! How can I help?" },
   ];
 
@@ -564,8 +757,39 @@ describe("TestDetailView", () => {
     expect(screen.getByText("Final answer")).toBeInTheDocument();
   });
 
-  it("shows the legacy reasoning toggle when there's no judgeResults but reasoning text exists", async () => {
-    const user = setupUser();
+  it("never draws the instructions the agent was given", () => {
+    render(
+      <TestDetailView
+        history={[{ role: "system", content: "Be brief." }, ...baseHistory]}
+        passed={true}
+      />,
+    );
+    // Annotators judge the exchange, not what the agent was told to do.
+    expect(screen.queryByText("Be brief.")).not.toBeInTheDocument();
+    expect(screen.queryByText("System")).not.toBeInTheDocument();
+  });
+
+  it("emphasises the final output without pass/fail chrome when showVerdict is false", () => {
+    const { container } = render(
+      <TestDetailView
+        history={[]}
+        passed={false}
+        showVerdict={false}
+        output={{ response: "Final answer" }}
+      />,
+    );
+    expect(screen.getByText("Final answer")).toBeInTheDocument();
+    expect(container.querySelector(".bg-red-500\\/20")).toBeNull();
+    expect(container.querySelector(".border-l-red-500")).toBeNull();
+    expect(container.querySelector(".border-l-foreground")).not.toBeNull();
+  });
+
+  it("never shows a reasoning toggle under the agent's answer, even with no judge results", () => {
+    // A reasoning string with no per-evaluator judge results has nowhere
+    // reliable to render here — the evaluator card next to the conversation
+    // is the one place that shows it (or nothing, if there is no card).
+    // Repeating it inline under the agent's answer duplicated the tool-call
+    // "Tool call test" card, so this pane never draws it, for any test type.
     render(
       <TestDetailView
         history={[]}
@@ -574,9 +798,51 @@ describe("TestDetailView", () => {
         reasoning="Because it was wrong"
       />,
     );
-    const toggle = screen.getByRole("button", { name: /reasoning/i });
-    await user.click(toggle);
-    expect(screen.getByText("Because it was wrong")).toBeInTheDocument();
+    expect(screen.getByText("Nope")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /reasoning/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("Because it was wrong")).not.toBeInTheDocument();
+  });
+
+  it("never shows a reasoning toggle for a tool-call test either", () => {
+    render(
+      <TestDetailView
+        history={[]}
+        passed={false}
+        output={{ response: "calling a tool with param success true" }}
+        reasoning="No tool calls were generated by the LLM"
+        evaluation={{ type: "tool_call", tool_calls: [] }}
+      />,
+    );
+    expect(
+      screen.getByText("calling a tool with param success true"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /reasoning/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("No tool calls were generated by the LLM"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("never shows a reasoning toggle for a single agent response either", () => {
+    render(
+      <TestDetailView
+        history={[{ role: "user", content: "What is 2+2?" }]}
+        passed={false}
+        output={{ response: "5" }}
+        reasoning="The answer should have been 4"
+        evaluation={{ type: "general" }}
+      />,
+    );
+    expect(screen.getByText("5")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /reasoning/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("The answer should have been 4"),
+    ).not.toBeInTheDocument();
   });
 
   it("renders output tool calls with a pass/fail border", () => {
@@ -633,7 +899,9 @@ describe("TestDetailView", () => {
         evaluation={{ type: "tool_call", criteria: "ignored" }}
       />,
     );
-    expect(screen.getByText("No conversation history available for this test")).toBeInTheDocument();
+    expect(
+      screen.getByText("No conversation history available for this test"),
+    ).toBeInTheDocument();
   });
 
   it("toggles between UI and JSON conversation views and copies the JSON", async () => {
@@ -660,6 +928,157 @@ describe("TestDetailView", () => {
 
     await user.click(screen.getByRole("button", { name: "UI" }));
     expect(screen.getByText("final")).toBeInTheDocument();
+  });
+
+  describe('a Single Agent Response test (evaluation.type === "general")', () => {
+    it("renders the input and output as a box pair instead of chat bubbles", () => {
+      const { container } = render(
+        <TestDetailView
+          history={[{ role: "user", content: "What is 2+2?" }]}
+          output={{ response: "4" }}
+          passed={false}
+          evaluation={{ type: "general" }}
+        />,
+      );
+      expect(screen.getByText("Input")).toBeInTheDocument();
+      expect(screen.getByText("What is 2+2?")).toBeInTheDocument();
+      expect(screen.getByText("Output")).toBeInTheDocument();
+      expect(screen.getByText("4")).toBeInTheDocument();
+      // No chat-bubble chrome for either turn, and no pass/fail badge on the
+      // Output box — the verdict already shows once, per evaluator, in the
+      // criteria panel next to it.
+      expect(screen.queryByText("Agent")).not.toBeInTheDocument();
+      expect(container.querySelector(".bg-red-500\\/20")).toBeNull();
+    });
+
+    it("renders output tool calls in the Output box", () => {
+      render(
+        <TestDetailView
+          history={[{ role: "user", content: "Book it" }]}
+          output={{
+            tool_calls: [
+              { tool: "book", arguments: { id: 1 }, output: "done" },
+            ],
+          }}
+          passed={true}
+          evaluation={{ type: "general" }}
+        />,
+      );
+      expect(screen.getByText("book")).toBeInTheDocument();
+    });
+
+    it("shows an em dash placeholder in each box when there is no input or output", () => {
+      render(
+        <TestDetailView
+          history={[]}
+          passed={true}
+          evaluation={{ type: "general" }}
+        />,
+      );
+      expect(screen.getAllByText("—")).toHaveLength(2);
+      // The chat-history empty state does not also show up.
+      expect(
+        screen.queryByText("No conversation history available for this test"),
+      ).not.toBeInTheDocument();
+    });
+
+    it("uses the same box pair for its Tool Call test, which is marked by `input` alone", () => {
+      render(
+        <TestDetailView
+          history={[{ role: "user", content: "Hi" }]}
+          input="Hi"
+          output={{
+            tool_calls: [
+              { tool: "dummy", arguments: { success: true }, output: "ok" },
+            ],
+          }}
+          passed={false}
+          evaluation={{ type: "tool_call" }}
+        />,
+      );
+      expect(screen.getByText("Input")).toBeInTheDocument();
+      expect(screen.getByText("Hi")).toBeInTheDocument();
+      // The tool call and what the tool answered both sit under Output.
+      expect(screen.getByText("Output")).toBeInTheDocument();
+      expect(screen.getByText("dummy")).toBeInTheDocument();
+      expect(screen.getByText(/ok/)).toBeInTheDocument();
+      expect(screen.queryByText("Agent")).not.toBeInTheDocument();
+    });
+
+    it("keeps chat bubbles for a conversation agent's tool call test, which carries no `input`", () => {
+      render(
+        <TestDetailView
+          history={[{ role: "user", content: "Hi" }]}
+          output={{ tool_calls: [{ tool: "dummy", arguments: {} }] }}
+          passed={false}
+          evaluation={{ type: "tool_call" }}
+        />,
+      );
+      expect(screen.queryByText("Input")).not.toBeInTheDocument();
+      expect(screen.getByText("Agent Tool Call")).toBeInTheDocument();
+    });
+  });
+});
+
+describe("EvaluationCriteriaPanel tool-call answers", () => {
+  const TOOL_CALL_EVALUATION = {
+    type: "tool_call",
+    tool_calls: [{ tool: "book_flight", arguments: { city: "NYC" } }],
+  };
+
+  it("names a finished answer after the evaluator that judged it", () => {
+    render(
+      <EvaluationCriteriaPanel
+        testType="tool_call"
+        passed={false}
+        evaluation={TOOL_CALL_EVALUATION}
+        judgeResults={[
+          {
+            evaluator_uuid: "ev-tool",
+            match: false,
+            reasoning: "The agent made the wrong tool call.",
+          },
+        ]}
+        evaluatorsByUuid={{
+          "ev-tool": {
+            uuid: "ev-tool",
+            name: "Tool call correctness",
+            output_type: "binary",
+          },
+        }}
+      />,
+    );
+    expect(screen.getByText("Tool call correctness")).toBeInTheDocument();
+    expect(screen.queryByText("Tool call test")).not.toBeInTheDocument();
+  });
+
+  it("falls back to the run's own pass or fail when there is no judge result", () => {
+    render(
+      <EvaluationCriteriaPanel
+        testType="tool_call"
+        passed={false}
+        reasoning="No tool calls were generated"
+        evaluation={TOOL_CALL_EVALUATION}
+      />,
+    );
+    expect(screen.getByText("Tool call test")).toBeInTheDocument();
+  });
+
+  it("puts that older answer below the expected tool calls, not above", () => {
+    render(
+      <EvaluationCriteriaPanel
+        testType="tool_call"
+        passed={false}
+        reasoning="No tool calls were generated"
+        evaluation={TOOL_CALL_EVALUATION}
+      />,
+    );
+    const heading = screen.getByText("Expected Tool Calls");
+    const answer = screen.getByText("Tool call test");
+    expect(
+      heading.compareDocumentPosition(answer) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
   });
 });
 
@@ -721,7 +1140,9 @@ describe("EvaluationCriteriaPanel", () => {
   });
 
   it("falls back to testCaseEvaluators variable_values when the judge result doesn't carry them inline", () => {
-    const judgeResults: JudgeResult[] = [{ evaluator_uuid: "ev-1", match: true }];
+    const judgeResults: JudgeResult[] = [
+      { evaluator_uuid: "ev-1", match: true },
+    ];
     render(
       <EvaluationCriteriaPanel
         testType="response"
@@ -730,7 +1151,10 @@ describe("EvaluationCriteriaPanel", () => {
           "ev-1": { uuid: "ev-1", name: "Politeness", output_type: "binary" },
         }}
         testCaseEvaluators={[
-          { evaluator_uuid: "ev-1", variable_values: { criteria: "from test case" } },
+          {
+            evaluator_uuid: "ev-1",
+            variable_values: { criteria: "from test case" },
+          },
         ]}
       />,
     );
@@ -750,7 +1174,9 @@ describe("EvaluationCriteriaPanel", () => {
 
   it("renders the final empty state when there's no judgeResults and no legacy criteria", () => {
     render(<EvaluationCriteriaPanel testType="response" />);
-    expect(screen.getByText("No evaluator details available")).toBeInTheDocument();
+    expect(
+      screen.getByText("No evaluator details available"),
+    ).toBeInTheDocument();
   });
 
   it("renders a tool-call test with a boolean passed verdict and expected tool calls", () => {
@@ -778,13 +1204,17 @@ describe("EvaluationCriteriaPanel", () => {
         evaluation={{ type: "tool_call" }}
       />,
     );
-    expect(screen.getByText("No expected tool calls specified")).toBeInTheDocument();
+    expect(
+      screen.getByText("No expected tool calls specified"),
+    ).toBeInTheDocument();
   });
 
   it("infers tool_call type from evaluation.tool_calls when testType is absent", () => {
     render(
       <EvaluationCriteriaPanel
-        evaluation={{ type: "", tool_calls: [{ tool: "x", arguments: {} }] } as any}
+        evaluation={
+          { type: "", tool_calls: [{ tool: "x", arguments: {} }] } as any
+        }
       />,
     );
     expect(screen.getByText("Expected Tool Calls")).toBeInTheDocument();

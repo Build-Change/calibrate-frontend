@@ -5,6 +5,7 @@ import { signOut } from "next-auth/react";
 import type { LLMModel } from "./agent-tabs/constants/providers";
 import { LLMSelectorModal } from "./agent-tabs/LLMSelectorModal";
 import { useOpenRouterModels, useAccessToken } from "@/hooks";
+import { overEvalLimit } from "@/lib/evalLimit";
 import { getDefaultHeaders } from "@/lib/api";
 import { BenchmarkResultsDialog } from "./BenchmarkResultsDialog";
 import {
@@ -14,7 +15,7 @@ import {
   PlusIcon,
   PlayIcon,
 } from "@/components/icons";
-import { Button } from "@/components/ui";
+import { Button, ConfirmDialog } from "@/components/ui";
 import { useHideFloatingButton } from "@/components/AppLayout";
 import {
   VerifyRequestPreviewDialog,
@@ -25,24 +26,28 @@ type TestData = {
   uuid: string;
   name: string;
   description: string;
-  type: "response" | "tool_call" | "conversation";
+  type: "response" | "tool_call" | "conversation" | "general";
   config: Record<string, any>;
   created_at: string;
   updated_at: string;
 };
 
 type ModelVerificationStatus =
-  | "unverified"
-  | "verifying"
-  | "verified"
-  | "failed";
+  "unverified" | "verifying" | "verified" | "failed";
 
 type BenchmarkDialogProps = {
   isOpen: boolean;
   onClose: () => void;
   agentUuid: string;
+  /** A general agent is probed with one input, not a conversation. */
+  agentNature?: "conversation" | "general";
   agentName: string;
+  /** The tests to compare the models on. Empty means every test linked to the
+   *  agent: the backend runs them all when it is sent no uuids, so comparing
+   *  every test does not need the list. */
   tests: TestData[];
+  /** How many tests an empty `tests` stands for, for the progress numbers. */
+  totalTests?: number;
   onBenchmarkCreated?: (taskId: string) => void;
   agentType?: "agent" | "connection";
   benchmarkModelsVerified?: Record<
@@ -52,12 +57,30 @@ type BenchmarkDialogProps = {
   benchmarkProvider?: string;
 };
 
+type ModelVerifications = Record<
+  string,
+  { verified: boolean; verified_at: string; error: string | null }
+>;
+
+/** The saved model checks worth showing on a fresh open: the ones that passed.
+ *  A past failure is not carried into a new window. */
+function keepVerified(saved?: ModelVerifications): ModelVerifications {
+  if (!saved) return {};
+  const verified: ModelVerifications = {};
+  for (const [id, entry] of Object.entries(saved)) {
+    if (entry.verified) verified[id] = entry;
+  }
+  return verified;
+}
+
 export function BenchmarkDialog({
   isOpen,
   onClose,
   agentUuid,
+  agentNature = "conversation",
   agentName,
   tests,
+  totalTests,
   onBenchmarkCreated,
   agentType,
   benchmarkModelsVerified: initialBenchmarkModelsVerified,
@@ -86,24 +109,18 @@ export function BenchmarkDialog({
       string,
       { verified: boolean; verified_at: string; error: string | null }
     >
-  >(() => {
-    if (!initialBenchmarkModelsVerified) return {};
-    const verified: typeof initialBenchmarkModelsVerified = {};
-    for (const [id, entry] of Object.entries(initialBenchmarkModelsVerified)) {
-      if (entry.verified) verified[id] = entry;
-    }
-    return verified;
-  });
+  >(() => keepVerified(initialBenchmarkModelsVerified));
   const [modelVerifyStatus, setModelVerifyStatus] = useState<
     Record<string, ModelVerificationStatus>
   >({});
 
+  const [confirmOpen, setConfirmOpen] = useState(false);
   const [verifyDialogOpen, setVerifyDialogOpen] = useState(false);
-  const [verifyMessages, setVerifyMessages] = useState<MessageRow[] | null>(null);
+  const [verifyMessages, setVerifyMessages] = useState<MessageRow[] | null>(
+    null,
+  );
   const [pendingVerifyAction, setPendingVerifyAction] = useState<
-    | { type: "run-comparison" }
-    | { type: "retry-all" }
-    | null
+    { type: "run-comparison" } | { type: "retry-all" } | null
   >(null);
 
   if (!isOpen) return null;
@@ -112,6 +129,13 @@ export function BenchmarkDialog({
     setSelectedModels([null]);
     setShowResults(false);
     setModelVerifyStatus({});
+    // A check that failed belongs to the models that were picked this time, so
+    // it goes with them. Without this the next open still shows the failure
+    // beside a model nobody has picked yet.
+    setBenchmarkModelsVerified(keepVerified(initialBenchmarkModelsVerified));
+    setModelSampleResponses({});
+    setExpandedModelError(null);
+    setConfirmOpen(false);
     setVerifyDialogOpen(false);
     setVerifyMessages(null);
     setPendingVerifyAction(null);
@@ -197,6 +221,7 @@ export function BenchmarkDialog({
   };
 
   const handleRunBenchmark = async () => {
+    setConfirmOpen(false);
     if (agentType === "connection") {
       const modelsToVerify = selectedModels
         .filter((m): m is LLMModel => m !== null)
@@ -310,7 +335,16 @@ export function BenchmarkDialog({
     }));
   };
 
-  const canRunBenchmark = selectedModels.some((m) => m !== null);
+  const chosenModels = selectedModels.filter((m): m is LLMModel => m !== null);
+  // The same rule `handleRunBenchmark` runs on: a connection agent has to pass
+  // a check with each model it has not been verified with yet, so the question
+  // says so before the reader agrees to it.
+  const needsVerification =
+    agentType === "connection" &&
+    chosenModels.some((m) => !benchmarkModelsVerified[m.id]?.verified);
+  // Empty `tests` means every linked test; `totalTests` is how many that is.
+  const benchmarkTestCount = tests.length > 0 ? tests.length : totalTests;
+  const canRunBenchmark = chosenModels.length > 0;
   const isVerifying = Object.values(modelVerifyStatus).some(
     (s) => s === "verifying",
   );
@@ -320,6 +354,10 @@ export function BenchmarkDialog({
       const existing = benchmarkModelsVerified[m.id];
       return existing && !existing.verified;
     });
+  // The checks only have something to say once a model is picked, so a window
+  // that is still empty gives the whole width to the picker.
+  const showStatusColumn =
+    agentType === "connection" && selectedModels.some((m) => m !== null);
   const maxModels = 5;
   const canAddMore = selectedModels.length < maxModels;
 
@@ -329,7 +367,7 @@ export function BenchmarkDialog({
     const liveStatus = modelVerifyStatus[modelId];
     if (liveStatus === "verifying") {
       return (
-        <span className="text-xs text-muted-foreground flex items-center gap-1">
+        <span className="text-xs text-muted-foreground flex items-center gap-1 shrink-0">
           <svg className="w-3 h-3 animate-spin" fill="none" viewBox="0 0 24 24">
             <circle
               className="opacity-25"
@@ -353,7 +391,7 @@ export function BenchmarkDialog({
     const existing = benchmarkModelsVerified[modelId];
     if (!existing) {
       return (
-        <span className="text-xs text-muted-foreground flex items-center gap-1">
+        <span className="text-xs text-muted-foreground flex items-center gap-1 shrink-0">
           <span className="w-1.5 h-1.5 rounded-full bg-muted-foreground/40 inline-block" />
           not checked
         </span>
@@ -361,7 +399,7 @@ export function BenchmarkDialog({
     }
     if (existing.verified) {
       return (
-        <span className="text-xs text-green-600 flex items-center gap-1">
+        <span className="text-xs text-green-600 flex items-center gap-1 shrink-0">
           <svg
             className="w-3 h-3"
             fill="none"
@@ -382,7 +420,7 @@ export function BenchmarkDialog({
     const isExpanded = expandedModelError === modelId;
     const hasDetails = existing.error || modelSampleResponses[modelId];
     return (
-      <span className="text-xs text-red-500 flex items-center gap-1.5">
+      <span className="text-xs text-red-500 flex items-center gap-1 shrink-0">
         <svg
           className="w-3 h-3"
           fill="none"
@@ -396,7 +434,8 @@ export function BenchmarkDialog({
             d="M6 18L18 6M6 6l12 12"
           />
         </svg>
-        failed
+        {/* With nothing to show, the cross alone would say nothing. */}
+        {!hasDetails && "failed"}
         {hasDetails && (
           <button
             type="button"
@@ -404,9 +443,10 @@ export function BenchmarkDialog({
               e.stopPropagation();
               setExpandedModelError(isExpanded ? null : modelId);
             }}
-            className="w-5 h-5 flex items-center justify-center rounded text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
-            title="View details"
+            aria-expanded={isExpanded}
+            className="flex items-center gap-0.5 rounded-md border border-red-500/40 bg-red-500/10 px-1.5 py-0.5 text-xs font-medium text-red-600 hover:bg-red-500/20 transition-colors cursor-pointer"
           >
+            See why
             <svg
               className={`w-3 h-3 transition-transform ${isExpanded ? "rotate-180" : ""}`}
               fill="none"
@@ -448,9 +488,9 @@ export function BenchmarkDialog({
         </div>
 
         {/* Content */}
-        <div className="flex-1 overflow-y-auto p-6 space-y-4">
+        <div className="flex-1 overflow-y-auto px-6 pb-6 pt-1 space-y-4">
           <div className="space-y-3">
-            <label className="text-sm font-medium text-foreground mb-2">
+            <label className="block text-sm font-medium text-foreground mb-3">
               Select Models
             </label>
 
@@ -470,15 +510,20 @@ export function BenchmarkDialog({
                             : "text-muted-foreground"
                         }
                       >
-                        {selectedModel
-                          ? selectedModel.name
-                          : "Select a model"}
+                        {selectedModel ? selectedModel.name : "Select a model"}
                       </span>
                       <ChevronDownIcon className="w-4 h-4 text-muted-foreground" />
                     </button>
-                    {/* Verification badge for connections */}
-                    {selectedModel &&
-                      getModelVerificationBadge(selectedModel.id)}
+                    {/* Verification badge for connections, once a model is
+                        picked. It sits right after the picker, and is as wide
+                        as the longest wording so every picker is the same size
+                        and none of them stops short. */}
+                    {showStatusColumn && (
+                      <div className="min-w-20 shrink-0 flex items-center">
+                        {selectedModel &&
+                          getModelVerificationBadge(selectedModel.id)}
+                      </div>
+                    )}
                   </div>
 
                   {/* Remove Button */}
@@ -567,7 +612,21 @@ export function BenchmarkDialog({
           <Button
             variant="primary"
             size="md"
-            onClick={handleRunBenchmark}
+            onClick={async () => {
+              // Every test is run once per model — check the moment the
+              // reader tries to run it, before the "are you sure" step,
+              // since both counts are already known here.
+              if (
+                await overEvalLimit(
+                  backendAccessToken,
+                  (benchmarkTestCount ?? 0) * chosenModels.length,
+                  "tests",
+                )
+              ) {
+                return;
+              }
+              setConfirmOpen(true);
+            }}
             disabled={!canRunBenchmark || isVerifying}
             className="flex items-center gap-2"
           >
@@ -600,11 +659,30 @@ export function BenchmarkDialog({
         agentName={agentName}
         testUuids={tests.map((t) => t.uuid)}
         testNames={tests.map((t) => t.name)}
+        totalTests={tests.length > 0 ? tests.length : totalTests}
         models={selectedModels.filter((m) => m !== null).map((m) => m!.id)}
         onBenchmarkCreated={onBenchmarkCreated}
       />
 
+      <ConfirmDialog
+        isOpen={confirmOpen}
+        onClose={() => setConfirmOpen(false)}
+        onConfirm={handleRunBenchmark}
+        title="Compare the models"
+        message={`${
+          needsVerification
+            ? "Your agent's connection is checked with each model first. Once it works, this"
+            : "This"
+        } will start the comparison on ${
+          benchmarkTestCount === undefined
+            ? "every test linked to this agent"
+            : `${benchmarkTestCount} ${benchmarkTestCount === 1 ? "test" : "tests"}`
+        } with ${chosenModels.map((m) => m.name).join(", ")}. Each test calls your agent once per model, evaluates its response against the evaluation criteria and reports the metrics.`}
+        confirmText="Start the comparison"
+      />
+
       <VerifyRequestPreviewDialog
+        agentNature={agentNature}
         open={verifyDialogOpen}
         onClose={() => {
           setVerifyDialogOpen(false);

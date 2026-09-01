@@ -1,7 +1,8 @@
 "use client";
 
 import React from "react";
-import { useRouter } from "next/navigation";
+import { useRouter } from "@/lib/nav";
+import { HOME_PATH } from "@/lib/routes";
 import { SpinnerIcon } from "@/components/icons";
 
 type LoadingStateProps = {
@@ -46,47 +47,67 @@ export function ErrorState({
 
 type NotFoundStateProps = {
   className?: string;
-  errorCode?: 401 | 403 | 404;
+  /**
+   * `"switching"` means the page hit a 403 or 404 and we are still working out
+   * whether it belongs to another of the user's workspaces. Show the spinner,
+   * not the dead-end screen, so a link that is about to switch workspaces
+   * never flashes a dead end first.
+   */
+  errorCode?: 401 | 403 | 404 | "switching";
+  /**
+   * What "Go to home" does. The default opens the agents page in the workspace
+   * on screen, which is right everywhere except when the screen is showing
+   * because that workspace is not the user's, and going back to it would show
+   * the same screen again.
+   */
+  onGoHome?: () => void;
 };
 
-const errorContent: Record<number, { title: string; message: string }> = {
+/**
+ * The backend answers anything the reader is not allowed to open with a 403, so
+ * a 404 now means the page really is not there.
+ */
+const errorContent: Record<number, { title: string; message?: string }> = {
   401: {
-    title: "Access Denied",
-    message: "You don't have permission to access this page.",
+    title: "You do not have access to this page",
+    message: "Please request the admin to share access with you.",
   },
   403: {
-    title: "Access Denied",
-    message: "You don't have permission to access this page.",
+    title: "You do not have access to this page",
+    message: "Please request the admin to share access with you.",
   },
   404: {
-    title: "Not Found",
-    message:
-      "The page you are looking for does not exist or may have been moved",
+    title: "This page is not available",
   },
 };
 
 export function NotFoundState({
   className = "",
   errorCode = 404,
+  onGoHome,
 }: NotFoundStateProps) {
   const router = useRouter();
+
+  if (errorCode === "switching") {
+    return <LoadingState className={className} />;
+  }
+
   const { title, message } = errorContent[errorCode] || errorContent[404];
 
   return (
     <div
       className={`flex flex-col items-center justify-center py-20 text-center px-4 ${className}`}
     >
-      <h1 className="text-7xl md:text-8xl font-bold text-muted-foreground">
-        {errorCode}
-      </h1>
-      <h2 className="text-xl md:text-2xl font-semibold text-foreground mt-4">
+      <h1 className="text-xl md:text-2xl font-semibold text-foreground">
         {title}
-      </h2>
-      <p className="text-base text-muted-foreground mt-2 max-w-md md:max-w-none">
-        {message}
-      </p>
+      </h1>
+      {message && (
+        <p className="text-base text-muted-foreground mt-2 max-w-md md:max-w-none">
+          {message}
+        </p>
+      )}
       <button
-        onClick={() => router.push("/agents")}
+        onClick={onGoHome ?? (() => router.push(HOME_PATH))}
         className="mt-6 h-10 px-4 rounded-md text-base font-medium bg-foreground text-background hover:opacity-90 transition-opacity cursor-pointer"
       >
         Go to home
@@ -103,6 +124,11 @@ type EmptyStateProps = {
     label: string;
     onClick: () => void;
   };
+  /**
+   * Buttons to show instead of `action`, for a screen whose own button is
+   * already styled (a create flow, a pair of buttons).
+   */
+  actions?: React.ReactNode;
   className?: string;
 };
 
@@ -111,6 +137,7 @@ export function EmptyState({
   title,
   description,
   action,
+  actions,
   className = "",
 }: EmptyStateProps) {
   return (
@@ -126,7 +153,8 @@ export function EmptyState({
       <p className="text-base text-muted-foreground mb-4 text-center">
         {description}
       </p>
-      {action && (
+      {actions}
+      {!actions && action && (
         <button
           onClick={action.onClick}
           className="h-10 px-4 rounded-md text-base font-medium border border-border bg-background hover:bg-muted/50 transition-colors cursor-pointer"

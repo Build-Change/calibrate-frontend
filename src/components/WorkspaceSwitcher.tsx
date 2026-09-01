@@ -1,6 +1,6 @@
 "use client";
 
-import Link from "next/link";
+import { useRouter as useNextRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import {
   useAccessToken,
@@ -8,34 +8,13 @@ import {
   useOrganizations,
 } from "@/hooks";
 import { CreateWorkspaceDialog } from "@/components/CreateWorkspaceDialog";
-import {
-  getActiveOrgUuid,
-  pickDefaultOrg,
-  type Organization,
-} from "@/lib/orgs";
+import { Link, usePathname } from "@/lib/nav";
+import { landingPathAfterSwitch, withWorkspace } from "@/lib/routes";
+import { type Organization } from "@/lib/orgs";
 
 type WorkspaceSwitcherProps = {
   collapsed: boolean;
 };
-
-// Root sidebar routes — mirrors the nav item ids in AppLayout. On a workspace
-// switch we drop any deep/detail route and land on the list page for the
-// section the user was in (e.g. /simulations/<id>/runs/<run> -> /simulations),
-// since the specific resource belongs to the old workspace and won't exist in
-// the new one. Sections without a list page (e.g. /datasets/<id>) fall back to
-// /agents, a known-good page for any workspace.
-const ROOT_SIDEBAR_ROUTES = new Set([
-  "agents",
-  "tools",
-  "evaluators",
-  "human-alignment",
-  "stt",
-  "tests",
-  "tts",
-  "personas",
-  "scenarios",
-  "simulations",
-]);
 
 function workspaceInitial(name: string): string {
   const trimmed = name.trim();
@@ -66,9 +45,10 @@ function WorkspaceAvatar({
 
 export function WorkspaceSwitcher({ collapsed }: WorkspaceSwitcherProps) {
   const accessToken = useAccessToken();
-  const { organizations, isLoading, createOrganization } =
-    useOrganizations(accessToken);
+  const { organizations, createOrganization } = useOrganizations(accessToken);
   const [activeUuid, setActiveUuid] = useActiveOrgUuid();
+  const router = useNextRouter();
+  const pathname = usePathname();
 
   const [open, setOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
@@ -95,49 +75,22 @@ export function WorkspaceSwitcher({ collapsed }: WorkspaceSwitcherProps) {
     organizations[0] ??
     null;
 
-  // Reconcile the stored active uuid against the fetched workspaces. If the
-  // user got removed from the active workspace (or it was deleted) while the
-  // app was open, the stored uuid no longer matches anything in the list.
-  // Without this, the sidebar silently shows the personal workspace as the
-  // label while API calls still carry the stale uuid as X-Org-UUID.
+  // Move to the same section under the workspace being switched to. The item
+  // the user was looking at belongs to the workspace they are leaving, so a
+  // detail page drops back to its list page (a simulation run reopens the
+  // simulations list). See landingPathAfterSwitch.
   //
-  // Read from localStorage directly rather than the React `activeUuid` state:
-  // useActiveOrgUuid initialises to null and only reads localStorage in an
-  // effect, so on every mount there's a window where the React state is null
-  // even though localStorage holds the real choice. Trusting the state here
-  // would overwrite the user's selection with the personal-fallback on every
-  // navigation.
-  useEffect(() => {
-    if (organizations.length === 0) return;
-    const persisted = getActiveOrgUuid();
-    if (persisted && organizations.some((o) => o.uuid === persisted)) return;
-    const fallback = pickDefaultOrg(organizations);
-    if (fallback && fallback.uuid !== persisted) {
-      setActiveUuid(fallback.uuid);
-    }
-  }, [organizations, activeUuid, setActiveUuid]);
-
-  const navigateAfterSwitch = () => {
-    // Stay on workspace settings if that's where the user is — switching
-    // workspaces from there should just reload settings for the new one.
-    const path = window.location.pathname;
-    if (path === "/workspace-settings") {
-      window.location.reload();
-      return;
-    }
-    // Land on the root sidebar page for the section the user is in, so e.g.
-    // a tools page stays on tools and a simulation run page reopens the
-    // simulations list. Unknown sections fall back to /agents.
-    const section = path.split("/")[1] ?? "";
-    const target = ROOT_SIDEBAR_ROUTES.has(section) ? `/${section}` : "/agents";
-    window.location.assign(target);
+  // Nothing needs reloading: the workspace is part of the address, so every
+  // request the new pages make already carries it.
+  const navigateAfterSwitch = (uuid: string) => {
+    router.push(withWorkspace(landingPathAfterSwitch(pathname), uuid));
   };
 
   const handleSelect = (uuid: string) => {
     if (uuid !== activeUuid) {
       setActiveUuid(uuid);
       setOpen(false);
-      navigateAfterSwitch();
+      navigateAfterSwitch(uuid);
       return;
     }
     setOpen(false);
@@ -149,7 +102,7 @@ export function WorkspaceSwitcher({ collapsed }: WorkspaceSwitcherProps) {
     const created = await createOrganization(name);
     if (created) {
       setActiveUuid(created.uuid);
-      navigateAfterSwitch();
+      navigateAfterSwitch(created.uuid);
     }
   };
 
@@ -177,15 +130,14 @@ export function WorkspaceSwitcher({ collapsed }: WorkspaceSwitcherProps) {
               <div className="absolute left-12 top-0 z-50">
                 <DropdownPanel
                   organizations={organizations}
-                  isLoading={isLoading}
                   activeUuid={activeUuid}
                   activeOrg={activeOrg}
                   onSelect={handleSelect}
+                  onNavigate={() => setOpen(false)}
                   onCreateClick={() => {
                     setOpen(false);
                     setCreateOpen(true);
                   }}
-                  onSettingsClick={() => setOpen(false)}
                 />
               </div>
             )}
@@ -213,7 +165,7 @@ export function WorkspaceSwitcher({ collapsed }: WorkspaceSwitcherProps) {
         >
           <WorkspaceAvatar org={activeOrg} />
           <span className="flex-1 min-w-0 text-sm font-medium text-foreground truncate">
-            {activeOrg?.name ?? (isLoading ? "Loading…" : "Workspace")}
+            {activeOrg?.name ?? "Workspace"}
           </span>
           <svg
             className="w-4 h-4 text-muted-foreground flex-shrink-0"
@@ -234,15 +186,14 @@ export function WorkspaceSwitcher({ collapsed }: WorkspaceSwitcherProps) {
           <div className="absolute left-3 top-full z-50 mt-1">
             <DropdownPanel
               organizations={organizations}
-              isLoading={isLoading}
               activeUuid={activeUuid}
               activeOrg={activeOrg}
               onSelect={handleSelect}
+              onNavigate={() => setOpen(false)}
               onCreateClick={() => {
                 setOpen(false);
                 setCreateOpen(true);
               }}
-              onSettingsClick={() => setOpen(false)}
             />
           </div>
         )}
@@ -258,22 +209,22 @@ export function WorkspaceSwitcher({ collapsed }: WorkspaceSwitcherProps) {
 
 type DropdownPanelProps = {
   organizations: Organization[];
-  isLoading: boolean;
   activeUuid: string | null;
   activeOrg: Organization | null;
   onSelect: (uuid: string) => void;
   onCreateClick: () => void;
-  onSettingsClick: () => void;
+  /** Close the menu. The links below navigate without reloading the page, so
+      nothing else would take the menu off the screen. */
+  onNavigate: () => void;
 };
 
 function DropdownPanel({
   organizations,
-  isLoading,
   activeUuid,
   activeOrg,
   onSelect,
   onCreateClick,
-  onSettingsClick,
+  onNavigate,
 }: DropdownPanelProps) {
   return (
     <div
@@ -284,9 +235,7 @@ function DropdownPanel({
         <p className="px-2 py-1 text-xs font-medium uppercase tracking-wider text-muted-foreground">
           Workspaces
         </p>
-        {isLoading && organizations.length === 0 ? (
-          <p className="px-2 py-2 text-sm text-muted-foreground">Loading…</p>
-        ) : organizations.length === 0 ? (
+        {organizations.length === 0 ? (
           <p className="px-2 py-2 text-sm text-muted-foreground">
             No workspaces yet.
           </p>
@@ -335,8 +284,8 @@ function DropdownPanel({
       <div className="border-t border-border p-2 space-y-0.5">
         {activeOrg && (
           <Link
-            href="/workspace-settings"
-            onClick={onSettingsClick}
+            onClick={onNavigate}
+            href="/workspace-settings?tab=admin"
             className="w-full flex items-center gap-2 px-2 py-1.5 rounded-md text-sm text-foreground hover:bg-accent/50 transition-colors cursor-pointer"
           >
             <svg
@@ -358,6 +307,28 @@ function DropdownPanel({
               />
             </svg>
             Workspace settings
+          </Link>
+        )}
+        {activeOrg && (
+          <Link
+            onClick={onNavigate}
+            href="/workspace-settings?tab=api-keys"
+            className="w-full flex items-center gap-2 px-2 py-1.5 rounded-md text-sm text-foreground hover:bg-accent/50 transition-colors cursor-pointer"
+          >
+            <svg
+              className="w-4 h-4 text-muted-foreground"
+              fill="none"
+              viewBox="0 0 24 24"
+              stroke="currentColor"
+              strokeWidth={1.5}
+            >
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                d="M15.75 5.25a3 3 0 013 3m3 0a6 6 0 01-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1121.75 8.25z"
+              />
+            </svg>
+            API keys
           </Link>
         )}
         <button

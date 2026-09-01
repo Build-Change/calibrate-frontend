@@ -16,7 +16,12 @@
 //   npm run test:e2e:integration  (sets E2E_FAKE_AI=1)
 // otherwise every test here is SKIPPED.
 import { test, expect } from "./fixtures";
-import { waitForOrgReady } from "./helpers";
+import {
+  chooseTestType,
+  createAgent,
+  waitForOrgReady,
+  workspacePath,
+} from "./helpers";
 import type { Page } from "@playwright/test";
 
 const FAKE_AI = process.env.E2E_FAKE_AI === "1";
@@ -44,44 +49,17 @@ const COMPLETED_RUN = {
   evaluators: [],
 };
 
-// Create a Connection agent through the "New agent" dialog and land on its
-// detail page (which defaults to the Connection tab). Mirrors
-// agent-detail.auth.spec.ts createAgent(kind="connection") — kept local per the
-// repo convention that specs copy helpers rather than share them.
-async function createConnectionAgent(page: Page, name: string): Promise<void> {
-  await page.goto("/agents");
-  await waitForOrgReady(page);
-
-  const heading = page.getByRole("heading", { name: "New agent" });
-  const createBtn = page.getByRole("button", { name: "Create", exact: true });
-  // Cold-start / auth race: on the first authenticated test the /agents route
-  // compiles on demand and the create can 401 (a no-op) or leave the dialog
-  // closed without navigating. Re-open and refill the dialog each retry so the
-  // block self-heals instead of spinning on a dialog that is no longer there.
-  await expect(async () => {
-    if (!(await heading.isVisible().catch(() => false))) {
-      await page.getByRole("button", { name: "New agent" }).first().click();
-      await expect(heading).toBeVisible();
-      await page.getByPlaceholder("Enter agent name").fill(name);
-      // "Connect your existing agent" switches the kind to connection.
-      await page.getByText("Connect your existing agent").click();
-    }
-    if (await createBtn.isVisible().catch(() => false)) {
-      await createBtn.click();
-    }
-    await expect(page).toHaveURL(/\/agents\/[0-9a-f-]{36}/, { timeout: 6000 });
-  }).toPass({ timeout: 45000 });
-}
-
 // On the connection agent's Connection tab, set its endpoint URL. The tab has
 // no explicit Save button for the URL: AgentDetail debounce-auto-saves on
 // change, so fill then give the debounce (~800ms) time to persist before we
 // leave the tab / trigger a run that reads the saved agent_url + unverified
 // flag. Mirrors agent-detail.auth.spec.ts.
 async function setConnectionUrl(page: Page, url: string): Promise<void> {
-  const urlInput = page.getByPlaceholder(
-    "https://your-agent.example.com/chat",
-  );
+  // A connection agent opens on Evaluators now, so reach the Connection tab,
+  // which sits just before Settings.
+  await page.getByRole("button", { name: "Connection", exact: true }).click();
+
+  const urlInput = page.getByPlaceholder("https://your-agent.example.com/chat");
   await expect(urlInput).toBeVisible({ timeout: 15000 });
   await urlInput.fill(url);
   await page.waitForTimeout(1500);
@@ -90,30 +68,99 @@ async function setConnectionUrl(page: Page, url: string): Promise<void> {
 // Delete an agent from the /agents list via its titled delete button.
 async function deleteAgent(page: Page, name: string): Promise<void> {
   await page.goto("/agents");
+  await waitForOrgReady(page);
   const row = page.locator("div.grid").filter({ hasText: name });
   await expect(row).toBeVisible({ timeout: 15000 });
   await row.getByRole("button", { name: "Delete agent" }).click();
   await expect(
-    page.getByRole("heading", { name: "Delete agent" }),
+    page.getByRole("heading", { name: "Delete agent", exact: true }),
   ).toBeVisible();
   await page.getByRole("button", { name: "Delete", exact: true }).click();
   await expect(row).toHaveCount(0, { timeout: 15000 });
 }
 
+// Create a standalone "Agent reply" evaluator via /evaluators, unattached to any
+// agent. Mirrors runs.auth.spec.ts / evaluators.auth.spec.ts — its default
+// prompt has no `{{variables}}`, so only a name is needed.
+async function createUnattachedLlmEvaluator(
+  page: Page,
+  name: string,
+): Promise<void> {
+  await page.goto("/evaluators");
+  await waitForOrgReady(page);
+  await page.getByRole("button", { name: "Add evaluator" }).first().click();
+  const picker = page.locator(".fixed.inset-0.z-50");
+  await expect(
+    picker.getByRole("heading", {
+      name: "What is this evaluator for?",
+      exact: true,
+    }),
+  ).toBeVisible();
+  // The picker asks one question at a time now, so a reply in a
+  // conversation is reached by answering rather than by one click.
+  await picker.getByText("Text", { exact: true }).click();
+  await picker.getByText("Conversation", { exact: true }).click();
+  await picker.getByText("A single reply", { exact: true }).click();
+  await picker.getByRole("button", { name: "Continue" }).click();
+
+  await expect(
+    page.getByRole("heading", { name: "Add evaluator", exact: true }),
+  ).toBeVisible();
+  await expect(page.getByText("Select judge model")).toHaveCount(0, {
+    timeout: 20000,
+  });
+
+  await page
+    .getByPlaceholder("e.g. Gives the correct vaccination schedule")
+    .fill(name);
+  await page.getByRole("button", { name: "Create evaluator" }).click();
+
+  await expect(page.getByRole("link", { name: `Open ${name}` })).toBeVisible({
+    timeout: 20000,
+  });
+}
+
+// Delete `name` from the "My evaluators" list. Mirrors runs.auth.spec.ts.
+async function deleteEvaluatorFromLibrary(
+  page: Page,
+  name: string,
+): Promise<void> {
+  await page.goto("/evaluators");
+  await waitForOrgReady(page);
+  const card = page.getByRole("link", { name: `Open ${name}` });
+  await expect(card).toBeVisible({ timeout: 20000 });
+  await page
+    .locator(`[aria-label="Open ${name}"]`)
+    .locator("xpath=ancestor::*[.//button[@title='Delete evaluator']][1]")
+    .getByRole("button", { name: "Delete evaluator" })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "Delete evaluator", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Delete", exact: true }).click();
+  await expect(card).toHaveCount(0, { timeout: 15000 });
+}
+
 // From an agent's detail page, open the Tests tab and create a minimal
 // next-reply test attached to this agent. Mirrors runs.auth.spec.ts.
+// `extraEvaluatorName` is added on top via the dialog's own "Add evaluator"
+// picker — every agent now gets Correctness auto-attached on creation
+// (calibrate-backend #193), so a second, genuinely unattached evaluator is
+// what makes the "Attach this evaluator to the agent?" prompt below have
+// something real to fire on.
 async function createNextReplyTestOnAgent(
   page: Page,
   testName: string,
+  extraEvaluatorName: string,
 ): Promise<void> {
   await page.getByRole("button", { name: "Tests", exact: true }).click();
   await expect(page).toHaveURL(/tab=tests/);
 
   await page.getByRole("button", { name: "Create test", exact: true }).click();
   await expect(
-    page.getByRole("heading", { name: "Create a test" }),
+    page.getByRole("heading", { name: "Create a test", exact: true }),
   ).toBeVisible({ timeout: 15000 });
-  await page.getByText("Next reply test", { exact: true }).first().click();
+  await chooseTestType(page);
 
   const nameInput = page.getByPlaceholder(/Your .* name/i).first();
   await expect(nameInput).toBeVisible({ timeout: 15000 });
@@ -129,13 +176,26 @@ async function createNextReplyTestOnAgent(
     .getByPlaceholder("Criteria that the agent's response should satisfy")
     .fill("The agent answers the user's question clearly and politely.");
 
+  // Add the second evaluator (no variables to fill in — see
+  // createUnattachedLlmEvaluator).
+  await page.getByRole("button", { name: "Add evaluator" }).click();
+  await page.getByPlaceholder("Search evaluators").fill(extraEvaluatorName);
+  // The row's name opens a preview of the evaluator now; the checkbox is
+  // what selects it.
+  await page
+    .getByRole("checkbox", { name: `Select ${extraEvaluatorName}` })
+    .click();
+  await page.getByRole("button", { name: "Add (1)" }).click();
+
   await page.getByRole("button", { name: "Create", exact: true }).click();
 
-  // The new test seeds the default Correctness evaluator, which isn't on the
-  // agent yet, so TestsTabContent pops an "Update default evaluators?" prompt.
-  // Dismiss it — it otherwise overlays the Run/Compare buttons.
+  // Correctness is auto-attached to every agent on creation, but the second
+  // evaluator isn't, so TestsTabContent pops an "Attach this evaluator to the
+  // agent?" prompt for it. Dismiss it — it otherwise overlays the Run/Compare
+  // buttons.
   const evalPrompt = page.getByRole("heading", {
-    name: "Update default evaluators?",
+    name: "Attach this evaluator to the agent?",
+    exact: true,
   });
   await expect(evalPrompt).toBeVisible({ timeout: 15000 });
   await page.getByRole("button", { name: "Not now" }).click();
@@ -163,17 +223,21 @@ test.describe("Verify connection before running tests — agent Tests tab (fake-
   }) => {
     const name = `verify-tab ${Date.now()}`;
     const testName = `verify-tab test ${Date.now()}`;
+    const evaluatorName = `verify-tab evaluator ${Date.now()}`;
 
-    await createConnectionAgent(page, name);
+    await createUnattachedLlmEvaluator(page, evaluatorName);
+    await createAgent(page, name, "connection");
     await setConnectionUrl(page, "https://example.com/agent");
-    await createNextReplyTestOnAgent(page, testName);
+    await createNextReplyTestOnAgent(page, testName, evaluatorName);
 
     // Click Run all — for an unverified connection agent this opens the verify
     // dialog rather than starting a run.
     await page.getByRole("button", { name: /Run all/ }).click();
+    // Confirmation step before a run of every linked test.
+    await page.getByRole("button", { name: "Start the run" }).click();
 
     await expect(
-      page.getByRole("heading", { name: "Verify connection" }),
+      page.getByRole("heading", { name: "Verify connection", exact: true }),
     ).toBeVisible({ timeout: 15000 });
     // No run started — the results Summary tab is not present.
     await expect(
@@ -183,7 +247,10 @@ test.describe("Verify connection before running tests — agent Tests tab (fake-
     // Scope Verify clicks / dialog assertions to the dialog box: the agent
     // detail page has its own "Verify" button in the header.
     const verifyDialog = page.locator("div.fixed.inset-0.z-50").filter({
-      has: page.getByRole("heading", { name: "Verify connection" }),
+      has: page.getByRole("heading", {
+        name: "Verify connection",
+        exact: true,
+      }),
     });
 
     // Run the endpoint check. The real outbound verify call takes a few seconds.
@@ -203,6 +270,7 @@ test.describe("Verify connection before running tests — agent Tests tab (fake-
 
     await page.keyboard.press("Escape");
     await deleteAgent(page, name);
+    await deleteEvaluatorFromLibrary(page, evaluatorName);
   });
 
   // Pass path: mock ONLY the verify endpoint to succeed, then let the held run
@@ -212,6 +280,7 @@ test.describe("Verify connection before running tests — agent Tests tab (fake-
   }) => {
     const name = `verify-tab pass ${Date.now()}`;
     const testName = `verify-tab pass test ${Date.now()}`;
+    const evaluatorName = `verify-tab pass evaluator ${Date.now()}`;
 
     // Mock the verify call and the whole run (start + poll) before anything
     // triggers them: the backend rejects a run on an unverified connection
@@ -242,19 +311,25 @@ test.describe("Verify connection before running tests — agent Tests tab (fake-
       }),
     );
 
-    await createConnectionAgent(page, name);
+    await createUnattachedLlmEvaluator(page, evaluatorName);
+    await createAgent(page, name, "connection");
     await setConnectionUrl(page, "https://example.com/agent");
-    await createNextReplyTestOnAgent(page, testName);
+    await createNextReplyTestOnAgent(page, testName, evaluatorName);
 
     await page.getByRole("button", { name: /Run all/ }).click();
+    // Confirmation step before a run of every linked test.
+    await page.getByRole("button", { name: "Start the run" }).click();
 
     await expect(
-      page.getByRole("heading", { name: "Verify connection" }),
+      page.getByRole("heading", { name: "Verify connection", exact: true }),
     ).toBeVisible({ timeout: 15000 });
     // Scope the Verify click to the dialog box: the agent detail page has its
     // own "Verify" button in the header.
     const verifyDialog = page.locator("div.fixed.inset-0.z-50").filter({
-      has: page.getByRole("heading", { name: "Verify connection" }),
+      has: page.getByRole("heading", {
+        name: "Verify connection",
+        exact: true,
+      }),
     });
     await verifyDialog.getByRole("button", { name: "Verify" }).click();
 
@@ -271,5 +346,6 @@ test.describe("Verify connection before running tests — agent Tests tab (fake-
 
     await page.keyboard.press("Escape");
     await deleteAgent(page, name);
+    await deleteEvaluatorFromLibrary(page, evaluatorName);
   });
 });

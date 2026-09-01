@@ -18,16 +18,23 @@ import {
 } from "@/lib/benchmarkEvaluatorSummary";
 import { ResultPager, type TestRunEvaluator, type PagerNav } from "@/components/test-results/shared";
 import { ExportResultsButton } from "@/components/ExportResultsButton";
+import { StoppedRunPill } from "@/components/ui";
+import { isRunStopped, modelComparisonName } from "@/lib/testTypes";
+import { ResultTabs } from "@/components/ui";
 import { buildBenchmarkCsv } from "@/lib/exportTestResults";
 
 type BenchmarkStatusResponse = {
   task_id: string;
   status: string;
+  /** What the run is called. Absent on a backend that predates naming. */
+  name?: string | null;
   model_results?: BenchmarkModelResult[];
   leaderboard_summary?: BenchmarkLeaderboardSummaryRow[];
   /** Top-level per-evaluator metadata block — see TestRunEvaluator. */
   evaluators?: TestRunEvaluator[];
   error?: string;
+  /** True when someone stopped the run before it finished. */
+  aborted?: boolean;
 };
 
 export default function PublicBenchmarkPage() {
@@ -112,20 +119,20 @@ export default function PublicBenchmarkPage() {
   };
 
   return (
-    <PublicPageLayout title="LLM benchmark" contentClassName="max-w-[92rem]">
+    <PublicPageLayout
+      title={data.name ? modelComparisonName(data.name) : "LLM benchmark"}
+      pills={isRunStopped(data) ? <StoppedRunPill /> : undefined}
+      contentClassName="max-w-[92rem]"
+    >
       <div className="space-y-4 md:space-y-6">
         {/* Tab nav */}
         <div className="relative flex items-end justify-between gap-2 border-b border-border">
           <div className="flex gap-2">
-            {tabs.map((tab) => (
-              <button
-                key={tab}
-                onClick={() => setActiveTab(tab)}
-                className={`px-4 py-2 text-[13px] font-medium border-b-2 transition-colors cursor-pointer ${activeTab === tab ? "border-foreground text-foreground" : "border-transparent text-muted-foreground hover:text-foreground"}`}
-              >
-                {{ leaderboard: "Leaderboard", "top-picks": "Model selection", outputs: "Outputs", about: "About" }[tab]}
-              </button>
-            ))}
+            <ResultTabs
+              tabs={tabs}
+              activeTab={activeTab}
+              onChange={setActiveTab}
+            />
           </div>
           {activeTab === "outputs" && nav && selectedTest && (
             <div className="hidden md:flex absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2">
@@ -171,6 +178,8 @@ export default function PublicBenchmarkPage() {
             modelResults={data.model_results ?? []}
             filename={`benchmark-leaderboard-${token.replace(/[^a-zA-Z0-9_-]/g, "_")}`}
             benchmarkScoreLabel={benchmarkScoreLabel}
+            onReviewUnanswered={() => setActiveTab("outputs")}
+            runStopped={isRunStopped(data)}
           />
         )}
 
@@ -195,10 +204,11 @@ export default function PublicBenchmarkPage() {
           />
         )}
 
-        {/* Outputs Tab */}
+        {/* Results Tab */}
         {activeTab === "outputs" && data.model_results && data.model_results.length > 0 && (
           <div className="border border-border rounded-xl overflow-hidden" style={{ height: "calc(100vh - 220px)", minHeight: 620 }}>
             <BenchmarkOutputsPanel
+              runStopped={isRunStopped(data)}
               modelResults={data.model_results}
               expandedModels={expandedModels}
               onToggleModel={toggleModel}

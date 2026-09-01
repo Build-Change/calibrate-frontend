@@ -2,7 +2,6 @@ import React from "react";
 import { render, screen, setupUser, waitFor, act } from "@/test-utils";
 import { signOut } from "next-auth/react";
 import { TestsTabContent } from "../TestsTabContent";
-import { showLimitToast } from "@/constants/limits";
 import { toast } from "sonner";
 import {
   readBulkNameConflictMessage,
@@ -14,31 +13,46 @@ import {
 // ---------------------------------------------------------------------------
 
 const useAccessTokenMock = jest.fn();
-const useMaxRowsPerEvalMock = jest.fn();
+const getMaxRowsPerEvalMock = jest.fn(async () => 100);
 
 // Capture the deep-link hook's args (esp. onOpen) and expose a spy setParam so
 // we can assert URL writes/clears and drive the "open from URL" path directly.
+// The tab uses the hook twice (`testId` for the open test, `runId` for the open
+// run), so the args are kept per param and this file drives the `testId` one.
 let dialogUrlParamArgs: any = null;
 const setTestIdParamMock = jest.fn();
+// The same, for the `runId` param that names the run being watched.
+let runIdParamArgs: any = null;
+const setRunIdParamMock = jest.fn();
 
 jest.mock("../../../hooks", () => ({
   __esModule: true,
   useAccessToken: () => useAccessTokenMock(),
-  useMaxRowsPerEval: () => useMaxRowsPerEvalMock(),
+  usePageSize: jest.requireActual("../../../hooks/usePageSize").usePageSize,
+  PAGE_SIZE_OPTIONS: jest.requireActual("../../../hooks/usePageSize")
+    .PAGE_SIZE_OPTIONS,
+  useAgentTests: jest.requireActual("../../../hooks/useAgentTests")
+    .useAgentTests,
   useDialogUrlParam: (args: any) => {
+    if (args.param === "runId") {
+      runIdParamArgs = args;
+      return { setParam: setRunIdParamMock };
+    }
     dialogUrlParamArgs = args;
     return { setParam: setTestIdParamMock };
   },
 }));
 
+// The run size limit lives in startTestRunOrNotify, which reads it from here.
+jest.mock("../../../hooks/useMaxRowsPerEval", () => ({
+  __esModule: true,
+  useMaxRowsPerEval: () => 100,
+  getMaxRowsPerEval: (...args: unknown[]) => getMaxRowsPerEvalMock(...args),
+}));
+
 jest.mock("../../../lib/reportError", () => ({
   __esModule: true,
   reportError: jest.fn(),
-}));
-
-jest.mock("../../../constants/limits", () => ({
-  __esModule: true,
-  showLimitToast: jest.fn(),
 }));
 
 jest.mock("sonner", () => ({
@@ -114,6 +128,19 @@ jest.mock("../../AddTestDialog", () => ({
         >
           SubmitToolCall
         </button>
+        <button
+          onClick={() =>
+            props.onSubmit(
+              {
+                input: "What is the capital of France?",
+                evaluation: { type: "general" },
+              },
+              [{ evaluator_uuid: "e1" }],
+            )
+          }
+        >
+          SubmitGeneral
+        </button>
         <button onClick={props.onClose}>CloseAddTest</button>
       </div>
     ) : null;
@@ -185,7 +212,11 @@ jest.mock("../../BenchmarkResultsDialog", () => ({
 jest.mock("../CompareModelsButton", () => ({
   __esModule: true,
   CompareModelsButton: (props: any) => (
-    <button data-testid={`compare-${props.size}`} onClick={props.onClick}>
+    <button
+      data-testid={`compare-${props.size}`}
+      disabled={props.isConnectionUnverified || props.isBenchmarkDisabled}
+      onClick={props.onClick}
+    >
       Compare-{props.size}
     </button>
   ),
@@ -201,6 +232,9 @@ function jsonResponse(body: any, init: ResInit = {}) {
   return {
     ok,
     status,
+    // `apiClient` (used by the paged agent-tests fetch) reads the content
+    // type and the raw text, not just `json()`.
+    headers: new Headers({ "content-type": "application/json" }),
     json: async () => body,
     text: async () => JSON.stringify(body),
     clone() {
@@ -227,6 +261,15 @@ const toolCallTest = {
   created_at: "2026-01-01 09:00:00",
   updated_at: "2026-01-01 09:00:00",
 };
+const generalTest = {
+  uuid: "t4",
+  name: "Capital question test",
+  description: "",
+  type: "general" as const,
+  config: { input: "What is the capital of France?" },
+  created_at: "2026-01-01 09:00:00",
+  updated_at: "2026-01-01 09:00:00",
+};
 const libraryTest = {
   uuid: "t3",
   name: "Library only test",
@@ -242,15 +285,42 @@ let state: any;
 function installFetch() {
   global.fetch = jest.fn(async (url: string, opts: any = {}) => {
     const method = opts.method || "GET";
-    if (url.includes("/agent-tests/agent/") && url.endsWith("/tests")) {
-      return jsonResponse(state.agentTests, state.agentTestsInit);
+    // The agent's tests are paged, so the address carries `limit`/`offset`
+    // (and `q` while searching); match on the path alone.
+    const path = String(url).split("?")[0];
+    if (url.includes("/agent-tests/agent/") && path.endsWith("/tests")) {
+      if (state.agentTestsInit) {
+        return jsonResponse(state.agentTests, state.agentTestsInit);
+      }
+      // Search, type filter and paging all happen on the backend, so the fake
+      // one does them here rather than handing the whole list over.
+      const params = new URLSearchParams(String(url).split("?")[1] ?? "");
+      // No page size means the whole linked list, which is what Compare
+      // models asks for.
+      if (!params.get("limit") && state.allAgentTestsInit) {
+        return jsonResponse({}, state.allAgentTestsInit);
+      }
+      const q = (params.get("q") ?? "").toLowerCase();
+      const types = (params.get("type") ?? "").split(",").filter(Boolean);
+      const matching = state.agentTests.filter((t: any) => {
+        if (types.length > 0 && !types.includes(t.type)) return false;
+        return !q || t.name.toLowerCase().includes(q);
+      });
+      const limit = Number(params.get("limit") ?? matching.length);
+      const offset = Number(params.get("offset") ?? 0);
+      return jsonResponse({
+        items: matching.slice(offset, offset + limit),
+        total: matching.length,
+        limit,
+        offset,
+      });
     }
-    if (url.includes("/agent-tests/agent/") && url.endsWith("/runs")) {
+    if (url.includes("/agent-tests/agent/") && path.endsWith("/runs")) {
       return jsonResponse(state.pastRuns, state.pastRunsInit);
     }
     // POST /agent-tests/agent/{uuid}/run — starting a run. The component
     // creates the run here first and only then opens the runner dialog.
-    if (url.includes("/agent-tests/agent/") && url.endsWith("/run")) {
+    if (url.includes("/agent-tests/agent/") && path.endsWith("/run")) {
       return jsonResponse(
         state.startRun ?? { task_id: "task-new" },
         state.startRunInit,
@@ -258,6 +328,14 @@ function installFetch() {
     }
     if (url.includes("/agent-tests/bulk-delete-tests")) {
       const body = JSON.parse(opts.body);
+      if (!state.bulkDeleteInit) {
+        // The tab re-asks for the page after a delete, so the fake backend
+        // has to actually drop the rows.
+        const removed = new Set<string>(body.test_uuids);
+        state.agentTests = state.agentTests.filter(
+          (t: any) => !removed.has(t.uuid),
+        );
+      }
       return jsonResponse(
         state.bulkDelete ?? {
           deleted_count: body.test_uuids.length,
@@ -273,7 +351,10 @@ function installFetch() {
       return jsonResponse(state.pollBench, state.pollInit);
     }
     if (url.endsWith("/agent-tests")) {
-      return jsonResponse({}, state.agentTestsMutInit);
+      return jsonResponse(
+        state.agentTestsMutBody ?? {},
+        state.agentTestsMutInit,
+      );
     }
     if (url.endsWith("/tests/bulk")) {
       return jsonResponse(state.createResult ?? {}, state.createInit);
@@ -354,7 +435,7 @@ function renderComponent(
 beforeEach(() => {
   process.env.NEXT_PUBLIC_BACKEND_URL = "https://api.example.com";
   useAccessTokenMock.mockReturnValue("token-123");
-  useMaxRowsPerEvalMock.mockReturnValue(100);
+  getMaxRowsPerEvalMock.mockResolvedValue(100);
   deleteDialogProps = null;
   addTestDialogProps = null;
   dialogUrlParamArgs = null;
@@ -364,11 +445,11 @@ beforeEach(() => {
   benchmarkProps = null;
   benchmarkResultsProps = null;
   (signOut as jest.Mock).mockClear();
-  (showLimitToast as jest.Mock).mockClear();
   (readBulkNameConflictMessage as jest.Mock).mockResolvedValue(null);
   (readNameConflictMessage as jest.Mock).mockResolvedValue(null);
   state = {
     agentTests: [],
+    allAgentTestsInit: null as ResInit | null,
     pastRuns: [],
     allTests: [],
     testDetail: {
@@ -415,7 +496,7 @@ describe("TestsTabContent — load states", () => {
     const user = setupUser();
     renderComponent();
 
-    await screen.findByText("Failed to fetch agent tests");
+    await screen.findByText("Failed to load agent tests");
     await user.click(screen.getByText("Retry"));
     expect(reloadMock).toHaveBeenCalled();
 
@@ -439,10 +520,10 @@ describe("TestsTabContent — load states", () => {
     expect(global.fetch).not.toHaveBeenCalled();
   });
 
-  it("throws (surfaces error) when BACKEND_URL is unset", async () => {
+  it("shows the error state when BACKEND_URL is unset", async () => {
     process.env.NEXT_PUBLIC_BACKEND_URL = "";
     renderComponent();
-    await screen.findByText("BACKEND_URL environment variable is not set");
+    await screen.findByText("Failed to load agent tests");
   });
 });
 
@@ -459,34 +540,311 @@ describe("TestsTabContent — empty states", () => {
     expect(screen.queryByText("Add test")).not.toBeInTheDocument();
   });
 
-  it("shows the Add-test button in the empty state when the library has tests", async () => {
+  it("does not offer Add test even when the library has tests", async () => {
     state.allTests = [libraryTest];
     renderComponent();
     await screen.findByText("No tests attached");
-    await screen.findByText("Add test");
+    // Attaching an existing test is hidden for now: new tests come from
+    // Create test and Bulk upload.
+    expect(screen.queryByText("Add test")).not.toBeInTheDocument();
+    expect(screen.getByText("Create test")).toBeInTheDocument();
+  });
+});
+
+describe("TestsTabContent — paging", () => {
+  // 12 tests so the smallest page size (10) leaves a second page.
+  const manyTests = Array.from({ length: 12 }, (_, i) => ({
+    ...responseTest,
+    uuid: `p${i + 1}`,
+    name: `Paged test ${i + 1}`,
+  }));
+
+  beforeEach(() => {
+    window.localStorage.setItem("calibrate:items-page-size", "10");
+    state.agentTests = manyTests;
   });
 
-  it("shows the with-past-runs empty variant and the past runs panel", async () => {
-    state.pastRuns = [
-      {
-        uuid: "run-1",
-        name: "",
-        status: "completed",
-        type: "llm-unit-test",
-        updated_at: "2026-01-01 09:00:00",
-        total_tests: 3,
-        passed: 3,
-        failed: 0,
-        results: null,
-      },
-    ];
+  afterEach(() => {
+    window.localStorage.clear();
+  });
+
+  it("shows one page at a time and says how many there are in all", async () => {
     renderComponent();
-    await screen.findByText("No tests attached");
+    await screen.findAllByText("Paged test 1");
+
+    expect(screen.getByText("Showing 1–10 of 12 tests")).toBeInTheDocument();
+    expect(screen.queryAllByText("Paged test 11")).toHaveLength(0);
+  });
+
+  it("turns to the next page and back", async () => {
+    const user = setupUser();
+    renderComponent();
+    await screen.findAllByText("Paged test 1");
+
+    await user.click(screen.getByLabelText("Next page"));
+    await screen.findAllByText("Paged test 11");
+    expect(screen.getByText("Showing 11–12 of 12 tests")).toBeInTheDocument();
+    expect(screen.queryAllByText("Paged test 1")).toHaveLength(0);
+
+    await user.click(screen.getByLabelText("Previous page"));
+    await screen.findAllByText("Paged test 1");
+  });
+
+  it("clears the ticked rows when the page turns", async () => {
+    const user = setupUser();
+    renderComponent();
+    await screen.findAllByText("Paged test 1");
+
+    await user.click(screen.getByTitle("Select all"));
+    expect(screen.getByText(/tests selected/)).toBeInTheDocument();
+
+    await user.click(screen.getByLabelText("Next page"));
+    await screen.findAllByText("Paged test 11");
+    expect(screen.queryByText(/tests selected/)).not.toBeInTheDocument();
+  });
+
+  it("does not mention a connection check when there is nothing to verify", async () => {
+    const user = setupUser();
+    renderComponent();
+    await screen.findAllByText("Paged test 1");
+
+    await user.click(screen.getByText("Run all tests"));
     expect(
-      screen.getByText(/doesn't have any tests linked right now/),
+      screen.queryByText(/connection is checked first/),
+    ).not.toBeInTheDocument();
+  });
+
+  it("asks before running every linked test, and cancelling runs nothing", async () => {
+    const user = setupUser();
+    renderComponent();
+    await screen.findAllByText("Paged test 1");
+
+    await user.click(screen.getByText("Run all tests"));
+    expect(
+      screen.getByText("Run every test on this agent"),
     ).toBeInTheDocument();
-    expect(screen.getByText("Past runs")).toBeInTheDocument();
-    expect(screen.getByText("3 tests")).toBeInTheDocument();
+    expect(runPostCall()).toBeFalsy();
+
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(
+      screen.queryByText("Run every test on this agent"),
+    ).not.toBeInTheDocument();
+    expect(runPostCall()).toBeFalsy();
+  });
+
+  it("runs every linked test from Run all, not just the page", async () => {
+    const user = setupUser();
+    renderComponent();
+    await screen.findAllByText("Paged test 1");
+
+    await user.click(screen.getByText("Run all tests"));
+    await user.click(screen.getByRole("button", { name: "Start the run" }));
+    await waitFor(() => expect(runPostCall()).toBeTruthy());
+    // No list of test ids at all means "every test linked to this agent".
+    expect(JSON.parse(runPostCall()![1].body)).toEqual({});
+  });
+
+  it("compares models on every linked test without loading the list", async () => {
+    const user = setupUser();
+    renderComponent();
+    await screen.findAllByText("Paged test 1");
+    const callsBefore = (global.fetch as jest.Mock).mock.calls.length;
+
+    await user.click(screen.getByTestId("compare-header"));
+    await screen.findByTestId("benchmark-dialog");
+
+    // No test ids at all is what tells the backend to run every linked test,
+    // so nothing has to be fetched to open this.
+    expect(benchmarkProps.tests).toEqual([]);
+    expect(benchmarkProps.totalTests).toBe(12);
+    expect((global.fetch as jest.Mock).mock.calls.length).toBe(callsBefore);
+  });
+
+  it("goes back to the first page after a test is created, where it lands", async () => {
+    const user = setupUser();
+    renderComponent();
+    await screen.findAllByText("Paged test 1");
+
+    await user.click(screen.getByLabelText("Next page"));
+    await screen.findByText("Showing 11–12 of 12 tests");
+
+    await user.click(screen.getByText("Create test"));
+    await screen.findByTestId("add-test-dialog");
+    await user.click(screen.getByText("SetName"));
+    await user.click(screen.getByText("SubmitResponse"));
+
+    await screen.findByText("Showing 1–10 of 12 tests");
+  });
+
+  it("keeps the filters on screen when the chosen type has no tests", async () => {
+    const user = setupUser();
+    renderComponent();
+    await screen.findAllByText("Paged test 1");
+
+    // Every paged test is a response test, so this finds nothing.
+    await user.click(screen.getByRole("button", { name: "Tool Call" }));
+
+    await screen.findByText("No tests match your search");
+    // The reader has to be able to get back to All.
+    expect(screen.getByRole("button", { name: "All" })).toBeInTheDocument();
+    expect(screen.getByText("Run all tests")).toBeInTheDocument();
+  });
+
+  it("counts every linked test against the run limit, not the filtered ones", async () => {
+    getMaxRowsPerEvalMock.mockResolvedValue(5);
+    const user = setupUser();
+    state.agentTests = [...manyTests, toolCallTest];
+    renderComponent();
+    await screen.findAllByText("Paged test 1");
+
+    await user.click(screen.getByRole("button", { name: "Tool Call" }));
+    await screen.findAllByText("Weather tool test");
+
+    // One test matches the filter, but Run all runs all 13 — blocked before
+    // the confirm dialog even opens.
+    await user.click(screen.getByText("Run all tests"));
+    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    expect(
+      screen.queryByText("Run every test on this agent"),
+    ).not.toBeInTheDocument();
+    expect(runPostCall()).toBeFalsy();
+  });
+
+  it("blocks the bulk Run button before resolving the selection when it exceeds the limit", async () => {
+    getMaxRowsPerEvalMock.mockResolvedValue(1);
+    const user = setupUser();
+    renderComponent();
+    await screen.findAllByText("Paged test 1");
+
+    // Select-all-matching-under-a-filter resolves the selection with a real
+    // fetch — asserting that fetch never fires proves the count was checked
+    // before the selection was resolved, not just before the run POST.
+    await user.click(screen.getByRole("button", { name: "Agent Response" }));
+    await screen.findByText("Showing 1–10 of 12 tests");
+    await user.click(screen.getByTitle("Select all"));
+    await user.click(screen.getByText("Select all 12 tests"));
+    const callsBefore = (global.fetch as jest.Mock).mock.calls.length;
+
+    await user.click(screen.getByText("Run"));
+    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    expect(screen.queryByTestId("test-runner-dialog")).not.toBeInTheDocument();
+    expect((global.fetch as jest.Mock).mock.calls.length).toBe(callsBefore);
+  });
+
+  it("offers every test once the whole page is ticked, and counts them all", async () => {
+    const user = setupUser();
+    renderComponent();
+    await screen.findAllByText("Paged test 1");
+
+    await user.click(screen.getByTitle("Select all"));
+    expect(screen.getByText(/tests selected/)).toHaveTextContent(
+      "10 tests selected",
+    );
+
+    await user.click(screen.getByText("Select all 12 tests"));
+    expect(screen.getByText(/tests selected/)).toHaveTextContent(
+      "12 tests selected",
+    );
+  });
+
+  it("says so when the list of tests to delete cannot be read", async () => {
+    // Choosing every matching test asks the backend for their ids, so that
+    // read can fail on its own. The click must not be swallowed.
+    state.allAgentTestsInit = { ok: false, status: 500 };
+    const user = setupUser();
+    renderComponent();
+    await screen.findAllByText("Paged test 1");
+
+    await user.click(screen.getByTitle("Select all"));
+    await user.click(screen.getByText("Select all 12 tests"));
+    await user.click(screen.getByText("Delete"));
+
+    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    expect(screen.queryByTestId("delete-dialog")).not.toBeInTheDocument();
+    expect(
+      (global.fetch as jest.Mock).mock.calls.filter((c: any[]) =>
+        String(c[0]).endsWith("/agent-tests/bulk-delete-tests"),
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("removes every test, not only the page, once all are selected", async () => {
+    const user = setupUser();
+    renderComponent();
+    await screen.findAllByText("Paged test 1");
+
+    await user.click(screen.getByTitle("Select all"));
+    await user.click(screen.getByText("Select all 12 tests"));
+    await user.click(screen.getByText("Delete"));
+    await screen.findByTestId("delete-dialog");
+    await user.click(screen.getByText("ConfirmDelete"));
+
+    await waitFor(() => {
+      const deleted = (global.fetch as jest.Mock).mock.calls.find((c: any[]) =>
+        String(c[0]).endsWith("/agent-tests/bulk-delete-tests"),
+      );
+      expect(deleted).toBeTruthy();
+      expect(JSON.parse(deleted![1].body).test_uuids).toHaveLength(12);
+    });
+  });
+
+  it("runs every test with no ids when all are selected and nothing is filtered", async () => {
+    const user = setupUser();
+    renderComponent();
+    await screen.findAllByText("Paged test 1");
+
+    await user.click(screen.getByTitle("Select all"));
+    await user.click(screen.getByText("Select all 12 tests"));
+    await user.click(screen.getByText("Run"));
+
+    await waitFor(() => expect(runPostCall()).toBeTruthy());
+    expect(JSON.parse(runPostCall()![1].body)).toEqual({});
+  });
+
+  it("names the matching tests when all are selected under a filter", async () => {
+    const user = setupUser();
+    state.agentTests = [...manyTests, toolCallTest];
+    renderComponent();
+    await screen.findAllByText("Paged test 1");
+
+    // 13 tests, 12 of them reply tests: the reply filter spans two pages.
+    await user.click(screen.getByRole("button", { name: "Agent Response" }));
+    await screen.findByText("Showing 1–10 of 12 tests");
+    await user.click(screen.getByTitle("Select all"));
+    await user.click(screen.getByText("Select all 12 tests"));
+    await user.click(screen.getByText("Run"));
+
+    await waitFor(() => expect(runPostCall()).toBeTruthy());
+    // Not every linked test, so the run has to name the 12 that match.
+    expect(JSON.parse(runPostCall()![1].body).test_uuids).toHaveLength(12);
+  });
+
+  it("drops the across-pages selection when a row is unticked", async () => {
+    const user = setupUser();
+    renderComponent();
+    await screen.findAllByText("Paged test 1");
+
+    await user.click(screen.getByTitle("Select all"));
+    await user.click(screen.getByText("Select all 12 tests"));
+    await user.click(screen.getAllByTitle("Select test")[0]);
+
+    expect(screen.getByText(/tests selected/)).toHaveTextContent(
+      "9 tests selected",
+    );
+    expect(screen.queryByText("Select all 12 tests")).not.toBeInTheDocument();
+  });
+
+  it("asks the backend for the chosen type and keeps the count honest", async () => {
+    const user = setupUser();
+    state.agentTests = [...manyTests, toolCallTest];
+    renderComponent();
+    await screen.findAllByText("Paged test 1");
+
+    await user.click(screen.getByRole("button", { name: "Tool Call" }));
+
+    await screen.findAllByText("Weather tool test");
+    expect(screen.queryAllByText("Paged test 1")).toHaveLength(0);
+    expect(screen.getByText("1 test")).toBeInTheDocument();
   });
 });
 
@@ -500,34 +858,55 @@ describe("TestsTabContent — populated table", () => {
     await screen.findAllByText("Greeting test");
     expect(screen.getAllByText("Weather tool test")[0]).toBeInTheDocument();
     expect(screen.getByText("2 tests")).toBeInTheDocument();
-    expect(screen.getAllByText("Next Reply").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Agent Response").length).toBeGreaterThan(0);
   });
 
-  it("filters the list via the search input", async () => {
+  it("asks the backend for the tests matching what was typed", async () => {
     const user = setupUser();
     renderComponent();
     await screen.findAllByText("Greeting test");
 
+    // The backend does the searching, so the tab sends `q` and shows whatever
+    // comes back rather than filtering the rows it already has.
+    state.agentTests = [toolCallTest];
     await user.type(screen.getByPlaceholderText("Search tests"), "Weather");
-    expect(screen.queryAllByText("Greeting test")).toHaveLength(0);
-    expect(screen.getAllByText("Weather tool test")[0]).toBeInTheDocument();
 
-    // No match → empty message.
+    await waitFor(() =>
+      expect(screen.queryAllByText("Greeting test")).toHaveLength(0),
+    );
+    expect(screen.getAllByText("Weather tool test")[0]).toBeInTheDocument();
+    const searched = (global.fetch as jest.Mock).mock.calls.some(([url]) =>
+      String(url).includes("q=Weather"),
+    );
+    expect(searched).toBe(true);
+
+    // No match → the search-specific empty message, not the setup one.
+    state.agentTests = [];
     await user.clear(screen.getByPlaceholderText("Search tests"));
     await user.type(screen.getByPlaceholderText("Search tests"), "zzz");
-    expect(screen.getByText("No tests match your search")).toBeInTheDocument();
+    await screen.findByText("No tests match your search");
   });
 
-  it("filters the list by test type", async () => {
+  it("sends the evaluators when a general test is edited", async () => {
+    state.agentTests = [generalTest];
+    state.testDetail = { ...generalTest, evaluators: [] };
     const user = setupUser();
-    renderComponent();
-    await screen.findAllByText("Greeting test");
+    renderComponent({ agentNature: "general" });
+    await screen.findAllByText("Capital question test");
 
-    // "Tool Call" also appears as a type label in the table, so scope to the
-    // filter's button role.
-    await user.click(screen.getByRole("button", { name: "Tool Call" }));
-    expect(screen.queryAllByText("Greeting test")).toHaveLength(0);
-    expect(screen.getAllByText("Weather tool test")[0]).toBeInTheDocument();
+    await user.click(screen.getAllByText("Capital question test")[0]);
+    await screen.findByTestId("add-test-dialog");
+    await user.click(screen.getByText("SubmitGeneral"));
+
+    await waitFor(() => {
+      const putCall = (global.fetch as jest.Mock).mock.calls.find(
+        (c: any[]) => c[1]?.method === "PUT",
+      );
+      expect(putCall).toBeTruthy();
+      expect(JSON.parse(putCall![1].body).evaluators).toEqual([
+        { evaluator_uuid: "e1" },
+      ]);
+    });
   });
 
   it("selects all rows and shows the bulk-action toolbar, then clears", async () => {
@@ -538,8 +917,9 @@ describe("TestsTabContent — populated table", () => {
     await user.click(screen.getByTitle("Select all"));
     expect(screen.getByText("2")).toBeInTheDocument();
     expect(screen.getByText(/tests selected/)).toBeInTheDocument();
-    expect(screen.getByText("Remove")).toBeInTheDocument();
     expect(screen.getByText("Delete")).toBeInTheDocument();
+    // One removal action only: it deletes, it does not just detach.
+    expect(screen.queryByText("Remove")).not.toBeInTheDocument();
 
     await user.click(screen.getByText("Clear"));
     expect(screen.queryByText(/tests selected/)).not.toBeInTheDocument();
@@ -629,10 +1009,43 @@ describe("TestsTabContent — populated table", () => {
     await screen.findAllByText("Greeting test");
 
     await user.click(screen.getByText("Run all tests"));
+    await user.click(screen.getByRole("button", { name: "Start the run" }));
     await screen.findByTestId("test-runner-dialog");
     // Run-all-linked sends an empty body; the backend reads the link table.
     expect(JSON.parse(runPostCall()[1].body)).toEqual({});
     expect(screen.getByTestId("runner-task-id")).toHaveTextContent("task-new");
+  });
+
+  it("names the run it just started in the address, and clears it on close", async () => {
+    const user = setupUser();
+    renderComponent();
+    await screen.findAllByText("Greeting test");
+
+    await user.click(screen.getByText("Run all tests"));
+    await user.click(screen.getByRole("button", { name: "Start the run" }));
+    await screen.findByTestId("test-runner-dialog");
+    expect(setRunIdParamMock).toHaveBeenCalledWith("task-new");
+
+    await user.click(screen.getByText("CloseRunner"));
+    expect(setRunIdParamMock).toHaveBeenLastCalledWith(null);
+  });
+
+  it("reopens the run the address names, so a reload comes back to it", async () => {
+    renderComponent();
+    await screen.findAllByText("Greeting test");
+    expect(screen.queryByTestId("test-runner-dialog")).not.toBeInTheDocument();
+
+    await act(async () => {
+      runIdParamArgs.onOpen("task-from-address");
+    });
+    expect(screen.getByTestId("runner-task-id")).toHaveTextContent(
+      "task-from-address",
+    );
+
+    await act(async () => {
+      runIdParamArgs.onClose();
+    });
+    expect(screen.queryByTestId("test-runner-dialog")).not.toBeInTheDocument();
   });
 
   it("runs the selected tests from the bulk toolbar", async () => {
@@ -655,6 +1068,7 @@ describe("TestsTabContent — populated table", () => {
     await screen.findAllByText("Greeting test");
 
     await user.click(screen.getByText("Run all tests"));
+    await user.click(screen.getByRole("button", { name: "Start the run" }));
     await waitFor(() => expect(toast.error).toHaveBeenCalled());
     expect(screen.queryByTestId("test-runner-dialog")).not.toBeInTheDocument();
   });
@@ -666,6 +1080,7 @@ describe("TestsTabContent — populated table", () => {
     await screen.findAllByText("Greeting test");
 
     await user.click(screen.getByText("Run all tests"));
+    await user.click(screen.getByRole("button", { name: "Start the run" }));
     await waitFor(() =>
       expect(signOut).toHaveBeenCalledWith({ callbackUrl: "/login" }),
     );
@@ -673,15 +1088,23 @@ describe("TestsTabContent — populated table", () => {
     expect(toast.error).not.toHaveBeenCalled();
   });
 
-  it("shows a limit toast when running more tests than allowed", async () => {
-    useMaxRowsPerEvalMock.mockReturnValue(1);
+  it("shows a limit toast and starts nothing when running more tests than allowed", async () => {
+    getMaxRowsPerEvalMock.mockResolvedValue(1);
     const user = setupUser();
     renderComponent();
     await screen.findAllByText("Greeting test");
 
     await user.click(screen.getByText("Run all tests"));
-    expect(showLimitToast).toHaveBeenCalled();
+    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    expect(
+      screen.queryByText("Run every test on this agent"),
+    ).not.toBeInTheDocument();
     expect(screen.queryByTestId("test-runner-dialog")).not.toBeInTheDocument();
+    expect(
+      (global.fetch as jest.Mock).mock.calls.filter(([url]) =>
+        String(url).endsWith("/agent-tests/agent/agent-1/run"),
+      ),
+    ).toHaveLength(0);
   });
 });
 
@@ -779,6 +1202,7 @@ describe("TestsTabContent — run controls while a run is starting", () => {
     await screen.findAllByText("Greeting test");
 
     await user.click(runAllButton());
+    await user.click(screen.getByRole("button", { name: "Start the run" }));
     await waitFor(() => expect(runAllButton()).toBeDisabled());
     expect(runAllButton().querySelector(".animate-spin")).toBeInTheDocument();
     runTestButtons().forEach((btn) => expect(btn).toBeDisabled());
@@ -827,6 +1251,7 @@ describe("TestsTabContent — run controls while a run is starting", () => {
     await screen.findAllByText("Greeting test");
 
     await user.click(runAllButton());
+    await user.click(screen.getByRole("button", { name: "Start the run" }));
     await waitFor(() => expect(runAllButton()).toBeDisabled());
 
     await release();
@@ -861,7 +1286,9 @@ describe("TestsTabContent — run controls while a run is starting", () => {
     await release();
     await screen.findByTestId("test-runner-dialog");
     await waitFor(() =>
-      expect(screen.queryByRole("button", { name: "Run" })).not.toBeInTheDocument(),
+      expect(
+        screen.queryByRole("button", { name: "Run" }),
+      ).not.toBeInTheDocument(),
     );
   });
 
@@ -972,65 +1399,54 @@ describe("TestsTabContent — delete flows", () => {
     state.agentTests = [responseTest, toolCallTest];
   });
 
-  it("removes a single test from the agent (DELETE /agent-tests)", async () => {
+  it("deletes a single test from the workspace (POST /agent-tests/bulk-delete-tests)", async () => {
     const user = setupUser();
     renderComponent();
     await screen.findAllByText("Greeting test");
 
     await user.click(screen.getAllByTitle("Delete test")[0]);
     await screen.findByTestId("delete-dialog");
-    expect(screen.getByTestId("delete-title")).toHaveTextContent("Remove test");
-    await user.click(screen.getByText("ConfirmDelete"));
-
-    await waitFor(() =>
-      expect(screen.queryAllByText("Greeting test")).toHaveLength(0),
-    );
-    const deleteCall = (global.fetch as jest.Mock).mock.calls.find(
-      (c: any[]) =>
-        c[1]?.method === "DELETE" && String(c[0]).endsWith("/agent-tests"),
-    );
-    expect(deleteCall).toBeTruthy();
-  });
-
-  it("permanently deletes a single test via the dialog checkbox", async () => {
-    const user = setupUser();
-    renderComponent();
-    await screen.findAllByText("Greeting test");
-
-    await user.click(screen.getAllByTitle("Delete test")[0]);
-    await screen.findByTestId("delete-dialog");
-    // Toggle the "delete permanently" checkbox rendered inside extraContent.
-    await user.click(screen.getByRole("checkbox"));
     expect(screen.getByTestId("delete-title")).toHaveTextContent("Delete test");
-    await user.click(screen.getByText("ConfirmDelete"));
-
-    await waitFor(() => {
-      const bulkCall = (global.fetch as jest.Mock).mock.calls.find((c: any[]) =>
-        String(c[0]).includes("/agent-tests/bulk-delete-tests"),
-      );
-      expect(bulkCall).toBeTruthy();
-    });
-  });
-
-  it("bulk-removes selected tests", async () => {
-    const user = setupUser();
-    renderComponent();
-    await screen.findAllByText("Greeting test");
-
-    await user.click(screen.getByTitle("Select all"));
-    await user.click(screen.getByText("Remove"));
-    await screen.findByTestId("delete-dialog");
-    expect(screen.getByTestId("delete-title")).toHaveTextContent(
-      "Remove tests",
+    expect(screen.getByTestId("delete-message")).toHaveTextContent(
+      "Are you sure you want to delete this test? This cannot be undone.",
+    );
+    // A test belongs to one agent, so the window must not talk about others.
+    expect(screen.getByTestId("delete-message")).not.toHaveTextContent(
+      /every agent/i,
     );
     await user.click(screen.getByText("ConfirmDelete"));
 
     await waitFor(() =>
       expect(screen.queryAllByText("Greeting test")).toHaveLength(0),
     );
+    const deleteCalls = (global.fetch as jest.Mock).mock.calls.filter(
+      (c: any[]) => String(c[0]).endsWith("/agent-tests/bulk-delete-tests"),
+    );
+    expect(deleteCalls).toHaveLength(1);
+    expect(deleteCalls[0][1].method).toBe("POST");
+    expect(JSON.parse(deleteCalls[0][1].body)).toEqual({
+      agent_uuid: "agent-1",
+      test_uuids: [responseTest.uuid],
+    });
+    // Nothing on this tab only takes a test off the agent any more.
+    expect(
+      (global.fetch as jest.Mock).mock.calls.filter((c: any[]) =>
+        String(c[0]).endsWith("/agent-tests/bulk-unlink"),
+      ),
+    ).toHaveLength(0);
   });
 
-  it("bulk-deletes selected tests permanently", async () => {
+  it("does not offer a keep-in-the-library choice on a delete", async () => {
+    const user = setupUser();
+    renderComponent();
+    await screen.findAllByText("Greeting test");
+
+    await user.click(screen.getAllByTitle("Delete test")[0]);
+    await screen.findByTestId("delete-dialog");
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+  });
+
+  it("bulk-deletes selected tests", async () => {
     const user = setupUser();
     renderComponent();
     await screen.findAllByText("Greeting test");
@@ -1039,16 +1455,70 @@ describe("TestsTabContent — delete flows", () => {
     await user.click(screen.getByText("Delete"));
     await screen.findByTestId("delete-dialog");
     expect(screen.getByTestId("delete-title")).toHaveTextContent(
-      "Delete tests permanently",
+      "Delete tests",
+    );
+    expect(screen.getByTestId("delete-message")).toHaveTextContent(
+      "Are you sure you want to delete 2 tests? This cannot be undone.",
     );
     await user.click(screen.getByText("ConfirmDelete"));
 
-    await waitFor(() => {
-      const bulkCall = (global.fetch as jest.Mock).mock.calls.find((c: any[]) =>
-        String(c[0]).includes("/agent-tests/bulk-delete-tests"),
-      );
-      expect(bulkCall).toBeTruthy();
+    await waitFor(() =>
+      expect(screen.queryAllByText("Greeting test")).toHaveLength(0),
+    );
+
+    // One call for the whole selection, not one per test.
+    const deleteCalls = (global.fetch as jest.Mock).mock.calls.filter(
+      (c: any[]) => String(c[0]).endsWith("/agent-tests/bulk-delete-tests"),
+    );
+    expect(deleteCalls).toHaveLength(1);
+    expect(JSON.parse(deleteCalls[0][1].body)).toEqual({
+      agent_uuid: "agent-1",
+      test_uuids: [responseTest.uuid, toolCallTest.uuid],
     });
+  });
+
+  it("keeps the tests on screen when the delete call fails", async () => {
+    state.bulkDeleteInit = { ok: false, status: 500 };
+    const user = setupUser();
+    renderComponent();
+    await screen.findAllByText("Greeting test");
+
+    await user.click(screen.getByTitle("Select all"));
+    await user.click(screen.getByText("Delete"));
+    await screen.findByTestId("delete-dialog");
+    await user.click(screen.getByText("ConfirmDelete"));
+
+    // Wait for the failed call to have been made and settled, then check
+    // nothing was taken off the list and the window is still open.
+    await waitFor(() =>
+      expect(
+        (global.fetch as jest.Mock).mock.calls.filter((c: any[]) =>
+          String(c[0]).endsWith("/agent-tests/bulk-delete-tests"),
+        ),
+      ).toHaveLength(1),
+    );
+    expect(screen.getByTestId("delete-dialog")).toBeInTheDocument();
+    expect(screen.getAllByText("Greeting test").length).toBeGreaterThan(0);
+    // ...and the window says what happened rather than looking unchanged.
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Could not delete these tests. Please try again.",
+    );
+  });
+
+  it("says so in the window when deleting one test fails", async () => {
+    state.bulkDeleteInit = { ok: false, status: 500 };
+    const user = setupUser();
+    renderComponent();
+    await screen.findAllByText("Greeting test");
+
+    await user.click(screen.getAllByTitle("Delete test")[0]);
+    await screen.findByTestId("delete-dialog");
+    await user.click(screen.getByText("ConfirmDelete"));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not delete this test. Please try again.",
+    );
+    expect(screen.getAllByText("Greeting test").length).toBeGreaterThan(0);
   });
 
   it("closes the delete dialog via Cancel/Close", async () => {
@@ -1103,6 +1573,30 @@ describe("TestsTabContent — create / bulk upload / attach", () => {
     });
   });
 
+  it("creates a general test with its input and its evaluators", async () => {
+    const user = setupUser();
+    renderComponent({ agentNature: "general" });
+    await screen.findByText("No tests attached");
+
+    await user.click(screen.getByText("Create test"));
+    await screen.findByTestId("add-test-dialog");
+    await user.click(screen.getByText("SetName"));
+    await user.click(screen.getByText("SubmitGeneral"));
+
+    await waitFor(() => {
+      const bulkCall = (global.fetch as jest.Mock).mock.calls.find((c: any[]) =>
+        String(c[0]).endsWith("/tests/bulk"),
+      );
+      expect(bulkCall).toBeTruthy();
+      const item = JSON.parse(bulkCall![1].body).tests[0];
+      // Exactly one of the two content fields, and the evaluators must ride
+      // along or the test is created with nothing judging it.
+      expect(item.input).toBe("What is the capital of France?");
+      expect(item).not.toHaveProperty("conversation_history");
+      expect(item.evaluators).toEqual([{ evaluator_uuid: "e1" }]);
+    });
+  });
+
   it("shows a name-conflict error when create hits a conflict", async () => {
     (readBulkNameConflictMessage as jest.Mock).mockResolvedValue("conflict");
     state.createInit = { ok: false, status: 400 };
@@ -1116,6 +1610,51 @@ describe("TestsTabContent — create / bulk upload / attach", () => {
     await user.click(screen.getByText("SubmitResponse"));
 
     await screen.findByTestId("add-test-name-error");
+  });
+
+  it("does not blame the test type when the failure body cannot be read", async () => {
+    // A 502 that returns an HTML error page says nothing about types.
+    // Guessing "your types don't match" sends the reader off to change
+    // test types over what is really an outage.
+    state.createInit = { ok: false, status: 502 };
+    state.createResult = "<html>Bad Gateway</html>";
+    const user = setupUser();
+    renderComponent();
+    await screen.findByText("No tests attached");
+
+    await user.click(screen.getByText("Create test"));
+    await screen.findByTestId("add-test-dialog");
+    await user.click(screen.getByText("SetName"));
+    await user.click(screen.getByText("SubmitResponse"));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("add-test-error")).toHaveTextContent(
+        "Failed to create test",
+      ),
+    );
+    expect(screen.getByTestId("add-test-error")).not.toHaveTextContent(
+      /type doesn't match/,
+    );
+  });
+
+  it("shows a plain-language error when create-and-link fails because the type doesn't match", async () => {
+    state.createInit = { ok: false, status: 400 };
+    state.createResult = { detail: "interaction_type mismatch" };
+    const user = setupUser();
+    renderComponent();
+    await screen.findByText("No tests attached");
+
+    await user.click(screen.getByText("Create test"));
+    await screen.findByTestId("add-test-dialog");
+    await user.click(screen.getByText("SetName"));
+    await user.click(screen.getByText("SubmitResponse"));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("add-test-error")).toHaveTextContent(
+        "These tests can't be linked to this agent because their type doesn't match the agent's kind.",
+      ),
+    );
+    expect(screen.getByTestId("add-test-dialog")).toBeInTheDocument();
   });
 
   it("keeps the dialog open and shows a warning on partial attach failure", async () => {
@@ -1146,40 +1685,19 @@ describe("TestsTabContent — create / bulk upload / attach", () => {
     expect(screen.queryByTestId("bulk-upload-modal")).not.toBeInTheDocument();
   });
 
-  it("attaches existing tests via the Add-test dropdown", async () => {
-    state.allTests = [libraryTest];
+  it("passes agentNature through to the create dialog and bulk-upload modal", async () => {
     const user = setupUser();
-    renderComponent();
+    renderComponent({ agentNature: "general" });
     await screen.findByText("No tests attached");
 
-    await user.click(await screen.findByText("Add test"));
-    // dropdown search input appears
-    await screen.findByPlaceholderText("Search tests");
-    await user.click(await screen.findByText("Library only test"));
-    await user.click(screen.getByText("Add 1 test"));
+    await user.click(screen.getByText("Bulk upload"));
+    await screen.findByTestId("bulk-upload-modal");
+    expect(bulkUploadProps.agentNature).toBe("general");
+    await user.click(screen.getByText("CloseBulkUpload"));
 
-    await waitFor(() => {
-      const postCall = (global.fetch as jest.Mock).mock.calls.find(
-        (c: any[]) =>
-          c[1]?.method === "POST" && String(c[0]).endsWith("/agent-tests"),
-      );
-      expect(postCall).toBeTruthy();
-    });
-  });
-
-  it("select-all in the dropdown selects every available test", async () => {
-    state.allTests = [
-      libraryTest,
-      { ...libraryTest, uuid: "t4", name: "Second lib" },
-    ];
-    const user = setupUser();
-    renderComponent();
-    await screen.findByText("No tests attached");
-
-    await user.click(await screen.findByText("Add test"));
-    await screen.findByText("Select all");
-    await user.click(screen.getByText("Select all"));
-    expect(screen.getByText("Add 2 tests")).toBeInTheDocument();
+    await user.click(screen.getByText("Create test"));
+    await screen.findByTestId("add-test-dialog");
+    expect(addTestDialogProps.agentNature).toBe("general");
   });
 });
 
@@ -1192,8 +1710,10 @@ describe("TestsTabContent — benchmark & past runs", () => {
 
     await user.click(screen.getByTestId("compare-header"));
     await screen.findByTestId("benchmark-dialog");
-    // Header compare passes all agent tests.
-    expect(screen.getByTestId("benchmark-test-count")).toHaveTextContent("2");
+    // Header compare names no tests, which the backend reads as every test
+    // linked to the agent, and says how many that is for the progress count.
+    expect(screen.getByTestId("benchmark-test-count")).toHaveTextContent("0");
+    expect(benchmarkProps.totalTests).toBe(2);
   });
 
   it("opens the benchmark dialog scoped to selected tests (bulk Compare)", async () => {
@@ -1209,234 +1729,64 @@ describe("TestsTabContent — benchmark & past runs", () => {
     expect(screen.getByTestId("benchmark-test-count")).toHaveTextContent("1");
   });
 
-  it("adds an optimistic run when a benchmark is created", async () => {
-    state.agentTests = [responseTest];
+  it("blocks header Compare models before opening the picker when linked tests exceed the limit", async () => {
+    getMaxRowsPerEvalMock.mockResolvedValue(1);
+    state.agentTests = [responseTest, toolCallTest];
     const user = setupUser();
     renderComponent();
     await screen.findAllByText("Greeting test");
 
     await user.click(screen.getByTestId("compare-header"));
-    await screen.findByTestId("benchmark-dialog");
-    await user.click(screen.getByText("TriggerBenchmarkCreated"));
-    // A benchmark run row appears in the past runs list. The optimistic run
-    // has no model_results yet, so it renders "0 models".
-    await screen.findByText("0 models");
+    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    expect(screen.queryByTestId("benchmark-dialog")).not.toBeInTheDocument();
   });
 
-  it("adds an optimistic run as soon as a test run is created", async () => {
-    state.agentTests = [responseTest];
+  it("blocks bulk Compare models before resolving the selection when it exceeds the limit", async () => {
+    getMaxRowsPerEvalMock.mockResolvedValue(1);
+    state.agentTests = [responseTest, toolCallTest];
     const user = setupUser();
     renderComponent();
+    await screen.findAllByText("Greeting test");
+
+    const rowCheckboxes = screen.getAllByTitle("Select test");
+    await user.click(rowCheckboxes[0]);
+    await user.click(rowCheckboxes[1]);
+    await user.click(screen.getByTestId("compare-bulk"));
+    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    expect(screen.queryByTestId("benchmark-dialog")).not.toBeInTheDocument();
+  });
+
+  it("tells the parent when the run window is closed", async () => {
+    state.agentTests = [responseTest];
+    const onRunWindowClosed = jest.fn();
+    const user = setupUser();
+    renderComponent({ onRunWindowClosed });
     await screen.findAllByText("Greeting test");
 
     await user.click(screen.getByText("Run all tests"));
-    // The pending row is added by the parent when the POST returns, before
-    // (and independently of) the dialog reporting anything back.
-    await screen.findByText("Running");
+    await user.click(screen.getByRole("button", { name: "Start the run" }));
     await screen.findByTestId("test-runner-dialog");
-  });
-
-  it("renders past-run status pills (breakdown, error, complete)", async () => {
-    state.agentTests = [responseTest];
-    state.pastRuns = [
-      {
-        uuid: "run-breakdown",
-        name: "",
-        status: "completed",
-        type: "llm-unit-test",
-        updated_at: "2026-01-01 09:00:00",
-        total_tests: 3,
-        passed: 1,
-        failed: 1,
-        results: [
-          { passed: true },
-          { passed: false },
-          { passed: null, status: "error", error: "boom" },
-        ],
-      },
-      {
-        uuid: "run-bench-failed",
-        name: "Bench",
-        status: "failed",
-        type: "llm-benchmark",
-        updated_at: "2026-01-01 09:00:00",
-        total_tests: null,
-        passed: null,
-        failed: null,
-        model_results: [{ model: "a" }, { model: "b" }],
-      },
-    ];
-    renderComponent();
-    await screen.findAllByText("Greeting test");
-
-    expect(screen.getByText("1 Success")).toBeInTheDocument();
-    expect(screen.getByText("1 Fail")).toBeInTheDocument();
-    expect(screen.getByText("1 Error")).toBeInTheDocument();
-    expect(screen.getByText("Error")).toBeInTheDocument();
-    expect(screen.getByText("2 models")).toBeInTheDocument();
-  });
-
-  it("opens the unit-test results dialog when a past run row is clicked", async () => {
-    state.agentTests = [responseTest];
-    state.pastRuns = [
-      {
-        uuid: "run-unit",
-        name: "",
-        status: "completed",
-        type: "llm-unit-test",
-        updated_at: "2026-01-01 09:00:00",
-        total_tests: 2,
-        passed: 2,
-        failed: 0,
-        results: [
-          { passed: true, test_case: { name: "A" } },
-          { passed: true, test_case: { name: "B" } },
-        ],
-      },
-    ];
-    const user = setupUser();
-    renderComponent();
-    await screen.findAllByText("Greeting test");
-
-    // agentTests has 1 test ("1 test" count), so the run row's "2 tests"
-    // label is unambiguous.
-    await user.click(screen.getByText("2 tests"));
-    await screen.findByTestId("test-runner-dialog");
-    expect(screen.getByTestId("runner-task-id")).toHaveTextContent("run-unit");
-  });
-
-  it("opens the benchmark results dialog when a benchmark run row is clicked", async () => {
-    state.agentTests = [responseTest];
-    state.pastRuns = [
-      {
-        uuid: "run-bench",
-        name: "Bench",
-        status: "completed",
-        type: "llm-benchmark",
-        updated_at: "2026-01-01 09:00:00",
-        total_tests: null,
-        passed: null,
-        failed: null,
-        model_results: [{ model: "a" }],
-      },
-    ];
-    const user = setupUser();
-    renderComponent();
-    await screen.findAllByText("Greeting test");
-
-    await user.click(screen.getByText("1 model"));
-    await screen.findByTestId("benchmark-results-dialog");
-  });
-
-  it("switches to the new run and prepends its row when the dialog reports a rerun (onNewRun)", async () => {
-    // The dialog now creates the rerun itself and hands the parent the new run
-    // id + the tests it ran; the parent shows the pending row and re-points the
-    // dialog at that run.
-    state.agentTests = [responseTest];
-    state.pastRuns = [
-      {
-        uuid: "run-unit",
-        name: "",
-        status: "completed",
-        type: "llm-unit-test",
-        updated_at: "2026-01-01 09:00:00",
-        total_tests: 2,
-        passed: 2,
-        failed: 0,
-        results: [
-          { passed: true, test_case: { name: "A" } },
-          { passed: true, test_case: { name: "B" } },
-        ],
-      },
-    ];
-    const user = setupUser();
-    renderComponent();
-    await screen.findAllByText("Greeting test");
-
-    await user.click(screen.getByText("2 tests"));
-    await screen.findByTestId("test-runner-dialog");
-    expect(screen.getByTestId("runner-task-id")).toHaveTextContent("run-unit");
-    expect(screen.queryByText("Running")).not.toBeInTheDocument();
-
+    // The parent takes the reader to the Evaluations tab from here.
     await act(async () => {
-      testRunnerProps.onNewRun("task-rerun", ["t1"]);
+      testRunnerProps.onClose();
     });
-
-    // Same single dialog, now viewing the new run, plus a pending row for it.
-    expect(screen.getByTestId("runner-task-id")).toHaveTextContent(
-      "task-rerun",
-    );
-    await screen.findByText("Running");
+    expect(onRunWindowClosed).toHaveBeenCalled();
   });
 
-  it("reruns a benchmark: opens a direct benchmark dialog with the given models, no picker", async () => {
+  it("opens the run dialog and tells the parent a run started", async () => {
     state.agentTests = [responseTest];
-    state.pastRuns = [
-      {
-        uuid: "run-bench",
-        name: "Bench",
-        status: "completed",
-        type: "llm-benchmark",
-        updated_at: "2026-01-01 09:00:00",
-        total_tests: null,
-        passed: null,
-        failed: null,
-        model_results: [{ model: "a" }],
-      },
-    ];
+    const onRunStarted = jest.fn();
     const user = setupUser();
-    renderComponent();
+    renderComponent({ onRunStarted });
     await screen.findAllByText("Greeting test");
 
-    await user.click(screen.getByText("1 model"));
-    await screen.findByTestId("benchmark-results-dialog");
-
-    await act(async () => {
-      benchmarkResultsProps.onRerun(
-        ["gpt-4", "claude"],
-        ["tu-1", "tu-2"],
-        ["A", "B"],
-      );
-    });
-
-    await screen.findByTestId("benchmark-results-dialog");
-    // The direct-rerun instance carries the models/test subset/testNames and no
-    // taskId, so it POSTs a fresh benchmark rather than viewing an existing one.
-    expect(benchmarkResultsProps.taskId).toBeUndefined();
-    expect(benchmarkResultsProps.models).toEqual(["gpt-4", "claude"]);
-    expect(benchmarkResultsProps.testUuids).toEqual(["tu-1", "tu-2"]);
-    expect(benchmarkResultsProps.testNames).toEqual(["A", "B"]);
-    expect(typeof benchmarkResultsProps.onBenchmarkCreated).toBe("function");
+    await user.click(screen.getByText("Run all tests"));
+    await user.click(screen.getByRole("button", { name: "Start the run" }));
+    // The runs list lives in the Runs tab now, so this tab only opens the
+    // window on the new run and lets the parent refresh that tab.
+    await screen.findByTestId("test-runner-dialog");
+    expect(onRunStarted).toHaveBeenCalled();
   });
-
-  it("polls a pending run and updates its status", async () => {
-    state.agentTests = [responseTest];
-    state.pastRuns = [
-      {
-        uuid: "run-pending",
-        name: "",
-        status: "pending",
-        type: "llm-unit-test",
-        updated_at: "2026-01-01 09:00:00",
-        total_tests: 1,
-        passed: null,
-        failed: null,
-        results: [{ passed: null }],
-      },
-    ];
-    state.pollUnit = {
-      status: "completed",
-      total_tests: 1,
-      passed: 1,
-      failed: 0,
-      results: [{ passed: true }],
-    };
-    renderComponent();
-    await screen.findAllByText("Greeting test");
-    // The poll runs on the POLLING_INTERVAL_MS (3s) interval and flips the
-    // pending run to completed, surfacing the per-test breakdown.
-    await screen.findByText("1 Success", {}, { timeout: 5000 });
-  }, 10000);
 });
 
 describe("TestsTabContent — connection agent", () => {
@@ -1452,6 +1802,45 @@ describe("TestsTabContent — connection agent", () => {
     // No longer disabled — clicking now prompts to verify the connection first.
     expect(runAll).toBeEnabled();
     await user.click(runAll);
+    // The question says the connection check comes first.
+    expect(screen.getByText(/connection is checked first/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Start the run" }));
     expect(screen.getByText("Verify connection")).toBeInTheDocument();
+  });
+});
+
+describe("TestsTabContent — turning benchmarking on from Compare models", () => {
+  it("asks for the provider, saves it, then opens the benchmark window", async () => {
+    const user = setupUser();
+    const onEnableBenchmark = jest.fn();
+    state.agentTests = [responseTest];
+    renderComponent({
+      agentType: "connection",
+      connectionVerified: true,
+      supportsBenchmark: false,
+      onEnableBenchmark,
+    });
+    await screen.findAllByText("Greeting test");
+
+    await user.click(screen.getByTestId("compare-header"));
+    // The provider question, not the benchmark window.
+    expect(screen.queryByTestId("benchmark-dialog")).toBeNull();
+    await user.selectOptions(screen.getByLabelText("Model provider"), "google");
+    await user.click(screen.getByRole("button", { name: "Continue" }));
+
+    expect(onEnableBenchmark).toHaveBeenCalledWith("google");
+    await screen.findByTestId("benchmark-dialog");
+  });
+
+  it("keeps Compare models disabled when there is no way to turn benchmarking on", async () => {
+    state.agentTests = [responseTest];
+    renderComponent({
+      agentType: "connection",
+      connectionVerified: true,
+      supportsBenchmark: false,
+    });
+    await screen.findAllByText("Greeting test");
+
+    expect(screen.getByTestId("compare-header")).toBeDisabled();
   });
 });

@@ -10,7 +10,11 @@ import {
   ResultPager,
   type PagerNav,
 } from "@/components/test-results/shared";
-import { PublicPageLayout, PublicNotFound, PublicLoading } from "@/components/PublicPageLayout";
+import {
+  PublicPageLayout,
+  PublicNotFound,
+  PublicLoading,
+} from "@/components/PublicPageLayout";
 import {
   TestRunOutputsPanel,
   TestRunSummary,
@@ -18,38 +22,54 @@ import {
   evaluatorSummaryToAbout,
 } from "@/components/eval-details";
 import { ExportResultsButton } from "@/components/ExportResultsButton";
+import { ResultTabs } from "@/components/ui";
 import { buildTestRunCsv } from "@/lib/exportTestResults";
 import {
   buildEvaluatorSummaryFromResults,
+  toolCallEvaluatorUuidFromRows,
   toolCallPassFail,
 } from "@/lib/testRunSummary";
 import type { AggStat, LatencyStat } from "@/lib/llmMetrics";
+import {
+  isNotRun,
+  isRunStopped,
+  isUnanswered,
+  runDisplayName,
+} from "@/lib/testTypes";
+import { StoppedRunPill } from "@/components/ui";
 
 type TestCaseResult = {
-  test_uuid?: string;
+  test_case_id?: string;
   test_name?: string;
   name?: string;
-  status?: "passed" | "failed" | "error";
+  /** null / absent means the test has not finished. It never means the test
+   * produced no answer — read `unanswered` for that. */
   passed?: boolean | null;
+  /** True when the test produced no answer. `reasoning` then holds why. */
+  unanswered?: boolean;
   reasoning?: string;
   output?: TestCaseOutput | null;
   test_case?: TestCaseData | null;
-  chat_history?: { role: string; content: string }[];
-  evaluation?: { passed: boolean; message?: string; details?: Record<string, any> };
   judge_results?: JudgeResult[] | null;
-  /** Per-case agent latency (ms) / cost (USD) / total tokens. */
+  /** Per-case agent latency (ms) / cost (USD). */
   latency_ms?: number | null;
   cost?: number | null;
-  total_tokens?: number | null;
-  error?: string;
 };
 
 type TestRunStatusResponse = {
   task_id: string;
   status: string;
+  /** What the run is called. Absent on a backend that predates naming. */
+  name?: string | null;
   total_tests?: number;
   passed?: number;
   failed?: number;
+  /** How many of the tests produced no answer. */
+  unanswered_tests?: number;
+  /** True when the run gave up before it started every test. */
+  stopped_early?: boolean;
+  /** True when someone stopped the run before it finished. */
+  aborted?: boolean;
   results?: TestCaseResult[];
   /** Top-level per-evaluator metadata block — see TestRunEvaluator. */
   evaluators?: TestRunEvaluator[];
@@ -61,9 +81,12 @@ type TestRunStatusResponse = {
   error?: string;
 };
 
-function getStatus(r: TestCaseResult): "passed" | "failed" {
-  if (r.passed === true || r.status === "passed") return "passed";
-  return "failed";
+function getStatus(
+  r: TestCaseResult,
+  runStopped: boolean,
+): "passed" | "failed" | "not_run" {
+  if (isNotRun(r, runStopped)) return "not_run";
+  return r.passed === true ? "passed" : "failed";
 }
 
 export default function PublicTestRunPage() {
@@ -79,7 +102,9 @@ export default function PublicTestRunPage() {
     "summary",
   );
 
-  useEffect(() => { document.title = "LLM unit test | Calibrate"; }, []);
+  useEffect(() => {
+    document.title = "LLM component test | Calibrate";
+  }, []);
 
   useEffect(() => {
     const fetchData = async () => {
@@ -91,11 +116,17 @@ export default function PublicTestRunPage() {
           headers: { accept: "application/json" },
         });
 
-        if (res.status === 404) { setNotFound(true); return; }
+        if (res.status === 404) {
+          setNotFound(true);
+          return;
+        }
         if (!res.ok) throw new Error("Failed to load results");
 
         const result: TestRunStatusResponse = await res.json();
-        if (result.status !== "done" && result.status !== "completed") { setNotFound(true); return; }
+        if (result.status !== "done" && result.status !== "completed") {
+          setNotFound(true);
+          return;
+        }
 
         setData(result);
         if (result.results?.length) setSelectedId(`test-0`);
@@ -108,40 +139,58 @@ export default function PublicTestRunPage() {
     fetchData();
   }, [token]);
 
-  if (isLoading) return <PublicPageLayout><PublicLoading /></PublicPageLayout>;
-  if (notFound || !data) return <PublicPageLayout><PublicNotFound /></PublicPageLayout>;
+  if (isLoading)
+    return (
+      <PublicPageLayout>
+        <PublicLoading />
+      </PublicPageLayout>
+    );
+  if (notFound || !data)
+    return (
+      <PublicPageLayout>
+        <PublicNotFound />
+      </PublicPageLayout>
+    );
 
   const results = data.results ?? [];
-  const passed = results.filter((r) => getStatus(r) === "passed").length;
-  // Errored tests carry an `error`; keep them out of the pass-rate denominator
-  // so the rate matches the scored tests.
+  // Someone stopped this run before it finished, so the tests it never started
+  // are neither passes nor failures.
+  const wasStopped = isRunStopped(data);
+  const passed = results.filter((r) => getStatus(r, wasStopped) === "passed")
+    .length;
+  // A test that produced no answer was never scored; keep it out of the
+  // pass-rate denominator so the rate matches the tests that were.
   const failed = results.filter(
-    (r) => getStatus(r) === "failed" && !r.error,
+    (r) => getStatus(r, wasStopped) === "failed" && !isUnanswered(r),
   ).length;
   // Tool-call pass/fail split for the Summary tab's dedicated card.
   const toolCall = toolCallPassFail(
     results.map((r) => ({
       toolCall: r.test_case?.evaluation?.type === "tool_call",
-      passed: getStatus(r) === "passed",
-      failed: getStatus(r) === "failed" && !r.error,
+      passed: getStatus(r, wasStopped) === "passed",
+      failed: getStatus(r, wasStopped) === "failed" && !isUnanswered(r),
     })),
   );
 
   return (
-    <PublicPageLayout title="LLM unit test" contentClassName="max-w-[92rem]">
+    <PublicPageLayout
+      title={
+        data.name
+          ? runDisplayName("llm-unit-test", data.name)
+          : "LLM component test"
+      }
+      pills={wasStopped ? <StoppedRunPill /> : undefined}
+      contentClassName="max-w-[92rem]"
+    >
       <div className="space-y-4 md:space-y-6">
         {/* Tab nav */}
         <div className="relative flex items-end justify-between gap-2 border-b border-border">
           <div className="flex gap-2">
-            {(["summary", "outputs", "about"] as const).map((tab) => (
-              <button
-                key={tab}
-                onClick={() => setActiveTab(tab)}
-                className={`px-4 py-2 text-[13px] font-medium border-b-2 transition-colors cursor-pointer capitalize ${activeTab === tab ? "border-foreground text-foreground" : "border-transparent text-muted-foreground hover:text-foreground"}`}
-              >
-                {tab}
-              </button>
-            ))}
+            <ResultTabs
+              tabs={["summary", "outputs", "about"]}
+              activeTab={activeTab}
+              onChange={setActiveTab}
+            />
           </div>
           {activeTab === "outputs" && nav && selectedId && (
             <div className="hidden md:flex absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2">
@@ -161,7 +210,9 @@ export default function PublicTestRunPage() {
                   buildTestRunCsv(
                     results.map((r) => ({
                       name: r.name || r.test_case?.name || r.test_name,
-                      status: getStatus(r),
+                      status: isUnanswered(r)
+                        ? "error"
+                        : getStatus(r, wasStopped),
                       output: r.output,
                       testCase: r.test_case,
                       reasoning: r.reasoning,
@@ -183,10 +234,21 @@ export default function PublicTestRunPage() {
           <TestRunSummary
             passed={passed}
             total={passed + failed}
+            unanswered={data.unanswered_tests ?? 0}
+            stoppedEarly={data.stopped_early === true}
+            stopped={data.aborted === true}
+            runTotalTests={data.total_tests ?? results.length}
+            onReviewUnanswered={() => setActiveTab("outputs")}
             latency={data.latency_ms ?? null}
             cost={data.cost ?? null}
             tokens={data.total_tokens ?? null}
             toolCall={toolCall}
+            toolCallEvaluatorUuid={toolCallEvaluatorUuidFromRows(
+              results.map((r) => ({
+                testCase: r.test_case,
+                judgeResults: r.judge_results,
+              })),
+            )}
             evaluatorSummary={buildEvaluatorSummaryFromResults(
               results,
               Object.fromEntries(
@@ -199,18 +261,21 @@ export default function PublicTestRunPage() {
 
         {/* Outputs tab */}
         {activeTab === "outputs" && results.length > 0 && (
-          <div className="border border-border rounded-xl overflow-hidden" style={{ height: "calc(100vh - 220px)", minHeight: 620 }}>
+          <div
+            className="border border-border rounded-xl overflow-hidden"
+            style={{ height: "calc(100vh - 220px)", minHeight: 620 }}
+          >
             <TestRunOutputsPanel
               results={results.map((r, i) => ({
                 id: `test-${i}`,
-                name: r.name || r.test_case?.name || r.test_name || `Test ${i + 1}`,
-                status: getStatus(r),
+                name:
+                  r.name || r.test_case?.name || r.test_name || `Test ${i + 1}`,
+                status: getStatus(r, wasStopped),
+                unanswered: isUnanswered(r),
                 output: r.output ?? undefined,
                 testCase: r.test_case ?? undefined,
                 reasoning: r.reasoning,
-                evaluation: r.evaluation ?? { passed: getStatus(r) === "passed" },
                 judgeResults: r.judge_results ?? null,
-                error: r.error,
               }))}
               selectedId={selectedId}
               onSelect={setSelectedId}

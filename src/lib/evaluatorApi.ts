@@ -4,6 +4,16 @@ import { createRequestCache } from "@/lib/requestCache";
 import type { EvaluatorType } from "@/components/EvaluatorPills";
 
 /**
+ * One variable an evaluator's prompt expects a value for. Matches the shape
+ * `AddTestDialog` already declares so the two can be passed around freely.
+ */
+export type EvaluatorVariableDef = {
+  name: string;
+  description?: string;
+  default?: string;
+};
+
+/**
  * The list-level shape of an evaluator, shared by the `/evaluators` page, the
  * create/duplicate flows, and the agent Evaluators tab. Deliberately a subset
  * of the full evaluator record — enough to render cards, pills, and run
@@ -23,10 +33,27 @@ export type EvaluatorData = {
   owner_user_id?: string | null;
   /** True for org default (forked seed) evaluators. The ONLY default marker. */
   is_default?: boolean;
+  /**
+   * Provenance of a forked default: the seed it came from (`source_default_slug`)
+   * or, for a legacy unforked seed, its own `slug`. Use `defaultOriginSlug` to
+   * resolve WHICH built-in default this is (e.g. seed a picker with
+   * `default-llm-next-reply`) — `is_default` only says it is one.
+   */
+  slug?: string | null;
+  source_default_slug?: string | null;
   data_type?: "text" | "audio";
   kind?: "single" | "side_by_side";
   output_type?: "binary" | "rating";
   evaluator_type?: EvaluatorType;
+  /**
+   * True on an evaluator the product needs, such as Tool call correctness:
+   * nobody may delete it, and what it judges is fixed. Absent means neither
+   * rule applies, which is how every evaluator behaved before this existed.
+   * The backend enforces both; this only decides what the screens offer.
+   */
+  is_protected?: boolean | null;
+  /** Returned by `GET /evaluators?include_defaults=true`. */
+  live_version?: { variables?: EvaluatorVariableDef[] | null } | null;
 };
 
 /**
@@ -43,13 +70,31 @@ export type EvaluatorData = {
  * NOTE: categorization only — NOT a permissions check. Org defaults are
  * editable/deletable forks, so edit/delete/new-version are allowed on both.
  */
-export function isDefaultEvaluator(e: { is_default?: boolean | null }): boolean {
+export function isDefaultEvaluator(e: {
+  is_default?: boolean | null;
+}): boolean {
   return !!e.is_default;
 }
 
 /** Whether this is a user-created (custom) evaluator — the inverse of default. */
 export function isOwnedEvaluator(e: { is_default?: boolean | null }): boolean {
   return !isDefaultEvaluator(e);
+}
+
+/**
+ * Whether this evaluator may be deleted. Unlike `isDefaultEvaluator`, this IS
+ * a permissions check, and it is the one place the rule lives: every screen
+ * offering a Delete on an evaluator must ask here rather than reading the
+ * field itself, so protecting the next evaluator is a backend change alone.
+ *
+ * Only an explicit `true` protects it. Absent leaves the evaluator deletable,
+ * which is how everything behaved before the field existed, so a list endpoint
+ * that does not send it yet cannot lock the button by accident.
+ */
+export function canDeleteEvaluator(e: {
+  is_protected?: boolean | null;
+}): boolean {
+  return !e.is_protected;
 }
 
 /**
@@ -113,6 +158,52 @@ export async function fetchAllEvaluators(
     if (!response.ok) throw new Error("Failed to fetch evaluators");
     return unwrapList<EvaluatorData>(await response.json());
   });
+}
+
+/** One saved version of an evaluator: how it judges and what it scores. */
+export type EvaluatorVersionDetail = {
+  uuid: string;
+  version_number: number;
+  judge_model: string;
+  system_prompt: string;
+  output_config: {
+    scale: {
+      value: boolean | number | string;
+      name: string;
+      description?: string;
+    }[];
+  } | null;
+  variables?: EvaluatorVariableDef[] | null;
+};
+
+/**
+ * One evaluator with every saved version. `live_version_index` points at the
+ * version in use; the list endpoints do not carry the prompt text, so anything
+ * showing a prompt has to read it from here.
+ */
+export type EvaluatorDetail = {
+  uuid: string;
+  name: string;
+  description?: string | null;
+  output_type?: "binary" | "rating";
+  evaluator_type?: EvaluatorType;
+  live_version_index?: number | null;
+  versions?: EvaluatorVersionDetail[];
+  /** On the same shared base every evaluator response returns. See canDeleteEvaluator. */
+  is_protected?: boolean | null;
+};
+
+/** Fetch one evaluator with its versions. */
+export async function fetchEvaluatorDetail(
+  uuid: string,
+  accessToken: string,
+): Promise<EvaluatorDetail> {
+  const response = await fetch(`${getBackendUrl()}/evaluators/${uuid}`, {
+    method: "GET",
+    headers: getDefaultHeaders(accessToken),
+  });
+  if (!response.ok) throw new Error("Failed to fetch evaluator");
+  return (await response.json()) as EvaluatorDetail;
 }
 
 /** Fetch the evaluators currently attached to an agent. */
@@ -195,4 +286,44 @@ export async function deleteEvaluator(
       await getEvaluatorErrorMessage(response, "Failed to delete evaluator"),
     );
   }
+}
+
+/**
+ * Permanently delete one saved version of an evaluator. The backend refuses to
+ * delete the current version (400): another version has to be made current
+ * first, so the page hides the control on that row and shows the backend's own
+ * wording if it comes back anyway. Finished runs keep naming the version they
+ * used.
+ */
+export async function deleteEvaluatorVersion(
+  evaluatorId: string,
+  versionId: string,
+  accessToken: string,
+): Promise<void> {
+  const response = await fetch(
+    `${getBackendUrl()}/evaluators/${evaluatorId}/versions/${versionId}`,
+    { method: "DELETE", headers: getDefaultHeaders(accessToken) },
+  );
+  if (await handledUnauthorized(response)) return;
+  if (!response.ok) {
+    throw new Error(
+      await getEvaluatorErrorMessage(response, "Failed to delete version"),
+    );
+  }
+}
+
+/**
+ * Whether an evaluator of this type can carry `{{variable}}` placeholders in
+ * its judge prompt. Only the two LLM-judged types can: the STT/TTS/conversation
+ * judges have no per-test place to fill values in. This is the ONE place the
+ * rule lives. The create flow and the new-version form on the evaluator detail
+ * page both call it, so they cannot drift apart. They did: edit used to accept
+ * `llm` only, which hid the variable fields on an `llm-general` evaluator and
+ * made saving a new version fail, since the backend refuses a version whose
+ * variable names differ from the previous one.
+ */
+export function supportsEvaluatorVariables(
+  type: EvaluatorType | undefined | null,
+): boolean {
+  return type === "llm" || type === "llm-general";
 }

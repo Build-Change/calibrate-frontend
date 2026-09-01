@@ -52,7 +52,9 @@ jest.mock("../human-labelling/bulk-upload-shared", () => ({
   ChatHistoryPreview: ({ turns }: { turns: unknown[] }) => (
     <div data-testid="chat-history-preview">{turns.length} turns</div>
   ),
-  generateGuidelinesPdf: jest.fn(() => new Blob(["pdf"], { type: "application/pdf" })),
+  generateGuidelinesPdf: jest.fn(
+    () => new Blob(["pdf"], { type: "application/pdf" }),
+  ),
 }));
 import { generateGuidelinesPdf } from "../human-labelling/bulk-upload-shared";
 
@@ -89,7 +91,14 @@ const EVALUATORS_RESPONSE = {
 };
 
 const TOOLS_RESPONSE = [
-  { uuid: "tool-1", name: "book_room", description: "", config: {}, created_at: "", updated_at: "" },
+  {
+    uuid: "tool-1",
+    name: "book_room",
+    description: "",
+    config: {},
+    created_at: "",
+    updated_at: "",
+  },
 ];
 
 function jsonResponse(body: unknown, status = 200) {
@@ -105,19 +114,32 @@ function makeFile(content: string, name = "tests.csv") {
 }
 
 async function uploadFile(content: string, name = "tests.csv") {
-  const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+  const input = document.querySelector(
+    'input[type="file"]',
+  ) as HTMLInputElement;
   const file = makeFile(content, name);
   await act(async () => {
-    Object.defineProperty(input, "files", { value: [file], configurable: true });
+    Object.defineProperty(input, "files", {
+      value: [file],
+      configurable: true,
+    });
     input.dispatchEvent(new Event("change", { bubbles: true }));
   });
 }
 
-async function selectTestType(user: ReturnType<typeof setupUser>, label: string) {
+// The dialog opens on the type picker: tap an option, then press Next to
+// move on to the upload steps.
+async function selectTestType(
+  user: ReturnType<typeof setupUser>,
+  label: string,
+) {
   await user.click(screen.getByText(label));
+  await user.click(screen.getByRole("button", { name: "Next" }));
 }
 
-function defaultProps(overrides: Partial<React.ComponentProps<typeof BulkUploadTestsModal>> = {}) {
+function defaultProps(
+  overrides: Partial<React.ComponentProps<typeof BulkUploadTestsModal>> = {},
+) {
   return {
     isOpen: true,
     onClose: jest.fn(),
@@ -135,39 +157,62 @@ beforeEach(() => {
   (Element.prototype as any).scrollIntoView = jest.fn();
   (Element.prototype as any).scrollTo = jest.fn();
   global.fetch = jest.fn((url: string) => {
-    if (String(url).includes("/evaluators")) return jsonResponse(EVALUATORS_RESPONSE) as any;
-    if (String(url).includes("/tools")) return jsonResponse(TOOLS_RESPONSE) as any;
+    if (String(url).includes("/evaluators"))
+      return jsonResponse(EVALUATORS_RESPONSE) as any;
+    if (String(url).includes("/tools"))
+      return jsonResponse(TOOLS_RESPONSE) as any;
     return jsonResponse({}) as any;
   }) as any;
 });
 
 describe("BulkUploadTestsModal", () => {
   it("renders nothing when isOpen is false", () => {
-    const { container } = render(<BulkUploadTestsModal {...defaultProps({ isOpen: false })} />);
+    const { container } = render(
+      <BulkUploadTestsModal {...defaultProps({ isOpen: false })} />,
+    );
     expect(container).toBeEmptyDOMElement();
   });
 
   it("renders the test type selector when open", () => {
     render(<BulkUploadTestsModal {...defaultProps()} />);
     expect(screen.getByText("Bulk upload tests")).toBeInTheDocument();
-    expect(screen.getByText("Next Reply")).toBeInTheDocument();
-    expect(screen.getByText("Tool Call")).toBeInTheDocument();
-    expect(screen.getByText("Conversation")).toBeInTheDocument();
+    expect(
+      screen.getByText("Does the agent give the right reply?"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Does the agent use the right tool?"),
+    ).toBeInTheDocument();
+  });
+
+  it("does not offer the conversation type", () => {
+    render(<BulkUploadTestsModal {...defaultProps()} />);
+    expect(screen.queryByText("Conversation test")).not.toBeInTheDocument();
   });
 
   it("closes via the header X button", async () => {
     const user = setupUser();
     const onClose = jest.fn();
-    const { container } = render(<BulkUploadTestsModal {...defaultProps({ onClose })} />);
+    const { container } = render(
+      <BulkUploadTestsModal {...defaultProps({ onClose })} />,
+    );
     const closeBtn = container.querySelector("button") as HTMLButtonElement;
     await user.click(closeBtn);
     expect(onClose).toHaveBeenCalled();
   });
 
-  it("closes via the Cancel button", async () => {
+  it("closes from the type picker via its close button", async () => {
     const user = setupUser();
     const onClose = jest.fn();
     render(<BulkUploadTestsModal {...defaultProps({ onClose })} />);
+    await user.click(screen.getByRole("button", { name: "Close" }));
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it("closes via the Cancel button on the upload step", async () => {
+    const user = setupUser();
+    const onClose = jest.fn();
+    render(<BulkUploadTestsModal {...defaultProps({ onClose })} />);
+    await selectTestType(user, "Does the agent use the right tool?");
     await user.click(screen.getByText("Cancel"));
     expect(onClose).toHaveBeenCalled();
   });
@@ -175,11 +220,13 @@ describe("BulkUploadTestsModal", () => {
   describe("Tool call uploads", () => {
     async function openToolCallDropzone(user: ReturnType<typeof setupUser>) {
       render(<BulkUploadTestsModal {...defaultProps()} />);
-      await selectTestType(user, "Tool Call");
-      await waitFor(() => expect(global.fetch).toHaveBeenCalledWith(
-        expect.stringContaining("/tools"),
-        expect.any(Object),
-      ));
+      await selectTestType(user, "Does the agent use the right tool?");
+      await waitFor(() =>
+        expect(global.fetch).toHaveBeenCalledWith(
+          expect.stringContaining("/tools"),
+          expect.any(Object),
+        ),
+      );
       await waitFor(() =>
         expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument(),
       );
@@ -198,9 +245,12 @@ describe("BulkUploadTestsModal", () => {
       await act(async () => {
         const dataTransfer = { files: [file] };
         dropzone.dispatchEvent(
-          Object.assign(new Event("drop", { bubbles: true, cancelable: true }), {
-            dataTransfer,
-          }),
+          Object.assign(
+            new Event("drop", { bubbles: true, cancelable: true }),
+            {
+              dataTransfer,
+            },
+          ),
         );
       });
       expect(screen.getByText("Please upload a .csv file")).toBeInTheDocument();
@@ -212,7 +262,9 @@ describe("BulkUploadTestsModal", () => {
       const csv = `name,conversation_history,tool_calls
 "Book room test","[{""role"":""user"",""content"":""hi""}]","[{""tool"":""book_room"",""arguments"":{},""accept_any_arguments"":true}]"`;
       await uploadFile(csv);
-      await waitFor(() => expect(screen.getByText("Found 1 test")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("Found 1 test")).toBeInTheDocument(),
+      );
       expect(screen.getByText("Book room test")).toBeInTheDocument();
     });
 
@@ -233,7 +285,9 @@ describe("BulkUploadTestsModal", () => {
       const user = setupUser();
       await openToolCallDropzone(user);
       await uploadFile("name,conversation_history,tool_calls\n");
-      await waitFor(() => expect(screen.getByText("CSV file is empty")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("CSV file is empty")).toBeInTheDocument(),
+      );
     });
 
     it("shows an error for missing required columns", async () => {
@@ -241,7 +295,9 @@ describe("BulkUploadTestsModal", () => {
       await openToolCallDropzone(user);
       await uploadFile(`name,conversation_history\n"a","[]"`);
       await waitFor(() =>
-        expect(screen.getByText(/Missing required columns/)).toBeInTheDocument(),
+        expect(
+          screen.getByText(/Missing required columns/),
+        ).toBeInTheDocument(),
       );
     });
 
@@ -253,7 +309,9 @@ describe("BulkUploadTestsModal", () => {
 "Dup","[{""role"":""user"",""content"":""hi""}]","[{""tool"":""book_room"",""arguments"":{},""accept_any_arguments"":true}]"`;
       await uploadFile(csv);
       await waitFor(() =>
-        expect(screen.getByText(/Duplicate test names found/)).toBeInTheDocument(),
+        expect(
+          screen.getByText(/Duplicate test names found/),
+        ).toBeInTheDocument(),
       );
     });
 
@@ -275,7 +333,9 @@ describe("BulkUploadTestsModal", () => {
 "Test A","","[{""tool"":""book_room""}]"`;
       await uploadFile(csv);
       await waitFor(() =>
-        expect(screen.getByText(/missing conversation_history/)).toBeInTheDocument(),
+        expect(
+          screen.getByText(/missing conversation_history/),
+        ).toBeInTheDocument(),
       );
     });
 
@@ -323,7 +383,9 @@ describe("BulkUploadTestsModal", () => {
 "Test A","[{""role"":""user"",""content"":""hi""}]","not json"`;
       await uploadFile(csv);
       await waitFor(() =>
-        expect(screen.getByText(/tool_calls is not valid JSON/)).toBeInTheDocument(),
+        expect(
+          screen.getByText(/tool_calls is not valid JSON/),
+        ).toBeInTheDocument(),
       );
     });
 
@@ -334,20 +396,26 @@ describe("BulkUploadTestsModal", () => {
 "Test A","[{""role"":""user"",""content"":""hi""}]","{""tool"":""book_room""}"`;
       await uploadFile(csv);
       await waitFor(() =>
-        expect(screen.getByText(/tool_calls must be a JSON array/)).toBeInTheDocument(),
+        expect(
+          screen.getByText(/tool_calls must be a JSON array/),
+        ).toBeInTheDocument(),
       );
     });
 
     it("shows a fetch-error message and blocks parsing when /tools fails", async () => {
       (global.fetch as jest.Mock).mockImplementation((url: string) => {
         if (String(url).includes("/tools")) {
-          return Promise.resolve({ ok: false, status: 500, json: async () => ({}) });
+          return Promise.resolve({
+            ok: false,
+            status: 500,
+            json: async () => ({}),
+          });
         }
         return jsonResponse({});
       });
       const user = setupUser();
       render(<BulkUploadTestsModal {...defaultProps()} />);
-      await selectTestType(user, "Tool Call");
+      await selectTestType(user, "Does the agent use the right tool?");
       await waitFor(() =>
         expect(screen.getByText(/Failed to load tools/)).toBeInTheDocument(),
       );
@@ -357,13 +425,17 @@ describe("BulkUploadTestsModal", () => {
       const { signOut } = jest.requireMock("next-auth/react");
       (global.fetch as jest.Mock).mockImplementation((url: string) => {
         if (String(url).includes("/tools")) {
-          return Promise.resolve({ ok: false, status: 401, json: async () => ({}) });
+          return Promise.resolve({
+            ok: false,
+            status: 401,
+            json: async () => ({}),
+          });
         }
         return jsonResponse({});
       });
       const user = setupUser();
       render(<BulkUploadTestsModal {...defaultProps()} />);
-      await selectTestType(user, "Tool Call");
+      await selectTestType(user, "Does the agent use the right tool?");
       await waitFor(() => expect(signOut).toHaveBeenCalled());
     });
 
@@ -374,7 +446,9 @@ describe("BulkUploadTestsModal", () => {
 "Empty history","[]","[{""tool"":""book_room""}]"
 "Empty calls","[{""role"":""user"",""content"":""hi""}]","[]"`;
       await uploadFile(csv);
-      await waitFor(() => expect(screen.getByText("Found 2 tests")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("Found 2 tests")).toBeInTheDocument(),
+      );
       expect(screen.getByText("(empty)")).toBeInTheDocument();
       expect(screen.getByText("empty tool_calls array")).toBeInTheDocument();
     });
@@ -385,7 +459,9 @@ describe("BulkUploadTestsModal", () => {
       const csv = `name,conversation_history,tool_calls
 "Args test","[{""role"":""user"",""content"":""hi""}]","[{""tool"":""book_room"",""arguments"":{""room"":""101"",""count"":3}},{""tool"":""book_room"",""is_called"":false},{""tool"":""book_room"",""accept_any_arguments"":true}]"`;
       await uploadFile(csv);
-      await waitFor(() => expect(screen.getByText("Found 1 test")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("Found 1 test")).toBeInTheDocument(),
+      );
       expect(screen.getByText("should NOT be called")).toBeInTheDocument();
       expect(screen.getByText("any arguments accepted")).toBeInTheDocument();
     });
@@ -402,22 +478,33 @@ describe("BulkUploadTestsModal", () => {
       });
       const user = setupUser();
       render(<BulkUploadTestsModal {...defaultProps()} />);
-      await selectTestType(user, "Tool Call");
+      await selectTestType(user, "Does the agent use the right tool?");
 
       const csv = `name,conversation_history,tool_calls
 "Book room test","[{""role"":""user"",""content"":""hi""}]","[{""tool"":""book_room"",""arguments"":{},""accept_any_arguments"":true}]"`;
-      const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+      const input = document.querySelector(
+        'input[type="file"]',
+      ) as HTMLInputElement;
       const file = makeFile(csv);
       await act(async () => {
-        Object.defineProperty(input, "files", { value: [file], configurable: true });
+        Object.defineProperty(input, "files", {
+          value: [file],
+          configurable: true,
+        });
         input.dispatchEvent(new Event("change", { bubbles: true }));
       });
       expect(screen.queryByText("Found 1 test")).not.toBeInTheDocument();
 
       await act(async () => {
-        resolveTools({ ok: true, status: 200, json: async () => TOOLS_RESPONSE });
+        resolveTools({
+          ok: true,
+          status: 200,
+          json: async () => TOOLS_RESPONSE,
+        });
       });
-      await waitFor(() => expect(screen.getByText("Found 1 test")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("Found 1 test")).toBeInTheDocument(),
+      );
     });
 
     it("removes an uploaded file via the clear button", async () => {
@@ -426,30 +513,43 @@ describe("BulkUploadTestsModal", () => {
       const csv = `name,conversation_history,tool_calls
 "Book room test","[{""role"":""user"",""content"":""hi""}]","[{""tool"":""book_room"",""arguments"":{},""accept_any_arguments"":true}]"`;
       await uploadFile(csv);
-      await waitFor(() => expect(screen.getByText("tests.csv")).toBeInTheDocument());
-      const clearBtn = screen.getByText("tests.csv").parentElement!.querySelector("button")!;
+      await waitFor(() =>
+        expect(screen.getByText("tests.csv")).toBeInTheDocument(),
+      );
+      const clearBtn = screen
+        .getByText("tests.csv")
+        .parentElement!.querySelector("button")!;
       await user.click(clearBtn);
       expect(screen.queryByText("tests.csv")).not.toBeInTheDocument();
     });
 
     it("submits successfully and calls onSuccess/onClose", async () => {
-      (global.fetch as jest.Mock).mockImplementation((url: string, opts?: any) => {
-        if (String(url).includes("/tools")) return jsonResponse(TOOLS_RESPONSE) as any;
-        if (String(url).includes("/tests/bulk")) {
-          return jsonResponse({ created: 1, warnings: [] }) as any;
-        }
-        return jsonResponse({}) as any;
-      });
+      (global.fetch as jest.Mock).mockImplementation(
+        (url: string, opts?: any) => {
+          if (String(url).includes("/tools"))
+            return jsonResponse(TOOLS_RESPONSE) as any;
+          if (String(url).includes("/tests/bulk")) {
+            return jsonResponse({ created: 1, warnings: [] }) as any;
+          }
+          return jsonResponse({}) as any;
+        },
+      );
       const user = setupUser();
       const onSuccess = jest.fn();
       const onClose = jest.fn();
-      render(<BulkUploadTestsModal {...defaultProps({ onSuccess, onClose })} />);
-      await selectTestType(user, "Tool Call");
-      await waitFor(() => expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument());
+      render(
+        <BulkUploadTestsModal {...defaultProps({ onSuccess, onClose })} />,
+      );
+      await selectTestType(user, "Does the agent use the right tool?");
+      await waitFor(() =>
+        expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument(),
+      );
       const csv = `name,conversation_history,tool_calls
 "Book room test","[{""role"":""user"",""content"":""hi""}]","[{""tool"":""book_room"",""arguments"":{},""accept_any_arguments"":true}]"`;
       await uploadFile(csv);
-      await waitFor(() => expect(screen.getByText("Found 1 test")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("Found 1 test")).toBeInTheDocument(),
+      );
 
       const uploadBtn = screen.getByText(/Upload 1 test/);
       await user.click(uploadBtn);
@@ -467,25 +567,35 @@ describe("BulkUploadTestsModal", () => {
 
     it("shows upload warnings without closing, then Done closes it", async () => {
       (global.fetch as jest.Mock).mockImplementation((url: string) => {
-        if (String(url).includes("/tools")) return jsonResponse(TOOLS_RESPONSE) as any;
+        if (String(url).includes("/tools"))
+          return jsonResponse(TOOLS_RESPONSE) as any;
         if (String(url).includes("/tests/bulk")) {
-          return jsonResponse({ created: 1, warnings: ["Test 1 had a minor issue"] }) as any;
+          return jsonResponse({
+            created: 1,
+            warnings: ["Test 1 had a minor issue"],
+          }) as any;
         }
         return jsonResponse({}) as any;
       });
       const user = setupUser();
       const onClose = jest.fn();
       render(<BulkUploadTestsModal {...defaultProps({ onClose })} />);
-      await selectTestType(user, "Tool Call");
-      await waitFor(() => expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument());
+      await selectTestType(user, "Does the agent use the right tool?");
+      await waitFor(() =>
+        expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument(),
+      );
       const csv = `name,conversation_history,tool_calls
 "Book room test","[{""role"":""user"",""content"":""hi""}]","[{""tool"":""book_room"",""arguments"":{},""accept_any_arguments"":true}]"`;
       await uploadFile(csv);
-      await waitFor(() => expect(screen.getByText("Found 1 test")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("Found 1 test")).toBeInTheDocument(),
+      );
       await user.click(screen.getByText(/Upload 1 test/));
 
       await waitFor(() =>
-        expect(screen.getByText("Test 1 had a minor issue")).toBeInTheDocument(),
+        expect(
+          screen.getByText("Test 1 had a minor issue"),
+        ).toBeInTheDocument(),
       );
       expect(onClose).not.toHaveBeenCalled();
       await user.click(screen.getByText("Done"));
@@ -494,7 +604,8 @@ describe("BulkUploadTestsModal", () => {
 
     it("shows an upload error message on failed submit", async () => {
       (global.fetch as jest.Mock).mockImplementation((url: string) => {
-        if (String(url).includes("/tools")) return jsonResponse(TOOLS_RESPONSE) as any;
+        if (String(url).includes("/tools"))
+          return jsonResponse(TOOLS_RESPONSE) as any;
         if (String(url).includes("/tests/bulk")) {
           return Promise.resolve({
             ok: false,
@@ -506,32 +617,47 @@ describe("BulkUploadTestsModal", () => {
       });
       const user = setupUser();
       render(<BulkUploadTestsModal {...defaultProps()} />);
-      await selectTestType(user, "Tool Call");
-      await waitFor(() => expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument());
+      await selectTestType(user, "Does the agent use the right tool?");
+      await waitFor(() =>
+        expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument(),
+      );
       const csv = `name,conversation_history,tool_calls
 "Book room test","[{""role"":""user"",""content"":""hi""}]","[{""tool"":""book_room"",""arguments"":{},""accept_any_arguments"":true}]"`;
       await uploadFile(csv);
-      await waitFor(() => expect(screen.getByText("Found 1 test")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("Found 1 test")).toBeInTheDocument(),
+      );
       await user.click(screen.getByText(/Upload 1 test/));
-      await waitFor(() => expect(screen.getByText("Bad request")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("Bad request")).toBeInTheDocument(),
+      );
     });
 
     it("falls back to a status-based error message when the body has no detail", async () => {
       (global.fetch as jest.Mock).mockImplementation((url: string) => {
-        if (String(url).includes("/tools")) return jsonResponse(TOOLS_RESPONSE) as any;
+        if (String(url).includes("/tools"))
+          return jsonResponse(TOOLS_RESPONSE) as any;
         if (String(url).includes("/tests/bulk")) {
-          return Promise.resolve({ ok: false, status: 403, json: async () => ({}) });
+          return Promise.resolve({
+            ok: false,
+            status: 403,
+            json: async () => ({}),
+          });
         }
         return jsonResponse({}) as any;
       });
       const user = setupUser();
       render(<BulkUploadTestsModal {...defaultProps()} />);
-      await selectTestType(user, "Tool Call");
-      await waitFor(() => expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument());
+      await selectTestType(user, "Does the agent use the right tool?");
+      await waitFor(() =>
+        expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument(),
+      );
       const csv = `name,conversation_history,tool_calls
 "Book room test","[{""role"":""user"",""content"":""hi""}]","[{""tool"":""book_room"",""arguments"":{},""accept_any_arguments"":true}]"`;
       await uploadFile(csv);
-      await waitFor(() => expect(screen.getByText("Found 1 test")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("Found 1 test")).toBeInTheDocument(),
+      );
       await user.click(screen.getByText(/Upload 1 test/));
       await waitFor(() =>
         expect(
@@ -543,20 +669,29 @@ describe("BulkUploadTestsModal", () => {
     it("signs out on a 401 submit response", async () => {
       const { signOut } = jest.requireMock("next-auth/react");
       (global.fetch as jest.Mock).mockImplementation((url: string) => {
-        if (String(url).includes("/tools")) return jsonResponse(TOOLS_RESPONSE) as any;
+        if (String(url).includes("/tools"))
+          return jsonResponse(TOOLS_RESPONSE) as any;
         if (String(url).includes("/tests/bulk")) {
-          return Promise.resolve({ ok: false, status: 401, json: async () => ({}) });
+          return Promise.resolve({
+            ok: false,
+            status: 401,
+            json: async () => ({}),
+          });
         }
         return jsonResponse({}) as any;
       });
       const user = setupUser();
       render(<BulkUploadTestsModal {...defaultProps()} />);
-      await selectTestType(user, "Tool Call");
-      await waitFor(() => expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument());
+      await selectTestType(user, "Does the agent use the right tool?");
+      await waitFor(() =>
+        expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument(),
+      );
       const csv = `name,conversation_history,tool_calls
 "Book room test","[{""role"":""user"",""content"":""hi""}]","[{""tool"":""book_room"",""arguments"":{},""accept_any_arguments"":true}]"`;
       await uploadFile(csv);
-      await waitFor(() => expect(screen.getByText("Found 1 test")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("Found 1 test")).toBeInTheDocument(),
+      );
       await user.click(screen.getByText(/Upload 1 test/));
       await waitFor(() => expect(signOut).toHaveBeenCalled());
     });
@@ -572,20 +707,28 @@ describe("BulkUploadTestsModal", () => {
 
     it("assigns tests to agents and includes agent_uuids on submit", async () => {
       (global.fetch as jest.Mock).mockImplementation((url: string) => {
-        if (String(url).includes("/tools")) return jsonResponse(TOOLS_RESPONSE) as any;
-        if (String(url).includes("/tests/bulk")) return jsonResponse({ created: 1 }) as any;
+        if (String(url).includes("/tools"))
+          return jsonResponse(TOOLS_RESPONSE) as any;
+        if (String(url).includes("/tests/bulk"))
+          return jsonResponse({ created: 1 }) as any;
         return jsonResponse({}) as any;
       });
       const user = setupUser();
       render(<BulkUploadTestsModal {...defaultProps()} />);
-      await selectTestType(user, "Tool Call");
-      await waitFor(() => expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument());
+      await selectTestType(user, "Does the agent use the right tool?");
+      await waitFor(() =>
+        expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument(),
+      );
       const csv = `name,conversation_history,tool_calls
 "Book room test","[{""role"":""user"",""content"":""hi""}]","[{""tool"":""book_room"",""arguments"":{},""accept_any_arguments"":true}]"`;
       await uploadFile(csv);
-      await waitFor(() => expect(screen.getByText("Found 1 test")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("Found 1 test")).toBeInTheDocument(),
+      );
 
-      await waitFor(() => expect(screen.getByTestId("multi-agent-picker")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByTestId("multi-agent-picker")).toBeInTheDocument(),
+      );
       await user.click(screen.getByText("Agent One"));
 
       await user.click(screen.getByText(/Upload 1 test/));
@@ -604,19 +747,31 @@ describe("BulkUploadTestsModal", () => {
 
     it("hides the assign-to-agents section when lockedAgentUuid is set and sends it on submit", async () => {
       (global.fetch as jest.Mock).mockImplementation((url: string) => {
-        if (String(url).includes("/tools")) return jsonResponse(TOOLS_RESPONSE) as any;
-        if (String(url).includes("/tests/bulk")) return jsonResponse({ created: 1 }) as any;
+        if (String(url).includes("/tools"))
+          return jsonResponse(TOOLS_RESPONSE) as any;
+        if (String(url).includes("/tests/bulk"))
+          return jsonResponse({ created: 1 }) as any;
         return jsonResponse({}) as any;
       });
       const user = setupUser();
-      render(<BulkUploadTestsModal {...defaultProps({ lockedAgentUuid: "locked-agent" })} />);
-      await selectTestType(user, "Tool Call");
-      await waitFor(() => expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument());
+      render(
+        <BulkUploadTestsModal
+          {...defaultProps({ lockedAgentUuid: "locked-agent" })}
+        />,
+      );
+      await selectTestType(user, "Does the agent use the right tool?");
+      await waitFor(() =>
+        expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument(),
+      );
       const csv = `name,conversation_history,tool_calls
 "Book room test","[{""role"":""user"",""content"":""hi""}]","[{""tool"":""book_room"",""arguments"":{},""accept_any_arguments"":true}]"`;
       await uploadFile(csv);
-      await waitFor(() => expect(screen.getByText("Found 1 test")).toBeInTheDocument());
-      expect(screen.queryByTestId("multi-agent-picker")).not.toBeInTheDocument();
+      await waitFor(() =>
+        expect(screen.getByText("Found 1 test")).toBeInTheDocument(),
+      );
+      expect(
+        screen.queryByTestId("multi-agent-picker"),
+      ).not.toBeInTheDocument();
 
       await user.click(screen.getByText(/Upload 1 test/));
       await waitFor(() =>
@@ -633,8 +788,11 @@ describe("BulkUploadTestsModal", () => {
     });
   });
 
-  describe("Next Reply (evaluator-based) uploads", () => {
-    async function pickEvaluator(user: ReturnType<typeof setupUser>, name: string) {
+  describe("Agent Response (evaluator-based) uploads", () => {
+    async function pickEvaluator(
+      user: ReturnType<typeof setupUser>,
+      name: string,
+    ) {
       const trigger = screen.getByText("Select one or more evaluators");
       await user.click(trigger);
       await waitFor(() => expect(screen.getByText(name)).toBeInTheDocument());
@@ -646,11 +804,13 @@ describe("BulkUploadTestsModal", () => {
     it("fetches llm evaluators and requires a selection before showing the dropzone", async () => {
       const user = setupUser();
       render(<BulkUploadTestsModal {...defaultProps()} />);
-      await selectTestType(user, "Next Reply");
-      await waitFor(() => expect(global.fetch).toHaveBeenCalledWith(
-        expect.stringContaining("/evaluators"),
-        expect.any(Object),
-      ));
+      await selectTestType(user, "Does the agent give the right reply?");
+      await waitFor(() =>
+        expect(global.fetch).toHaveBeenCalledWith(
+          expect.stringContaining("/evaluators"),
+          expect.any(Object),
+        ),
+      );
       expect(screen.queryByText(/Drag and drop a CSV/)).not.toBeInTheDocument();
 
       await pickEvaluator(user, "Helpfulness");
@@ -662,10 +822,16 @@ describe("BulkUploadTestsModal", () => {
     it("parses a valid response CSV with a variable evaluator", async () => {
       const user = setupUser();
       render(<BulkUploadTestsModal {...defaultProps()} />);
-      await selectTestType(user, "Next Reply");
-      await waitFor(() => expect(screen.queryByText("Loading evaluators")).not.toBeInTheDocument());
+      await selectTestType(user, "Does the agent give the right reply?");
+      await waitFor(() =>
+        expect(
+          screen.queryByText("Loading evaluators"),
+        ).not.toBeInTheDocument(),
+      );
       await pickEvaluator(user, "Helpfulness");
-      await waitFor(() => expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument(),
+      );
 
       const csv = `name,conversation_history,Helpfulness,Helpfulness/criteria
 "Greeting test","[{""role"":""user"",""content"":""hi""}]","true","Be nice"`;
@@ -679,9 +845,11 @@ describe("BulkUploadTestsModal", () => {
     it("errors when a row has an invalid include flag", async () => {
       const user = setupUser();
       render(<BulkUploadTestsModal {...defaultProps()} />);
-      await selectTestType(user, "Next Reply");
+      await selectTestType(user, "Does the agent give the right reply?");
       await pickEvaluator(user, "Helpfulness");
-      await waitFor(() => expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument(),
+      );
 
       const csv = `name,conversation_history,Helpfulness,Helpfulness/criteria
 "Greeting test","[{""role"":""user"",""content"":""hi""}]","maybe","Be nice"`;
@@ -694,9 +862,11 @@ describe("BulkUploadTestsModal", () => {
     it("errors when a required variable value is missing", async () => {
       const user = setupUser();
       render(<BulkUploadTestsModal {...defaultProps()} />);
-      await selectTestType(user, "Next Reply");
+      await selectTestType(user, "Does the agent give the right reply?");
       await pickEvaluator(user, "Helpfulness");
-      await waitFor(() => expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument(),
+      );
 
       const csv = `name,conversation_history,Helpfulness,Helpfulness/criteria
 "Greeting test","[{""role"":""user"",""content"":""hi""}]","true",""`;
@@ -709,9 +879,11 @@ describe("BulkUploadTestsModal", () => {
     it("errors when every evaluator is excluded on a row", async () => {
       const user = setupUser();
       render(<BulkUploadTestsModal {...defaultProps()} />);
-      await selectTestType(user, "Next Reply");
+      await selectTestType(user, "Does the agent give the right reply?");
       await pickEvaluator(user, "Politeness");
-      await waitFor(() => expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument(),
+      );
 
       const csv = `name,conversation_history,Politeness
 "Greeting test","[{""role"":""user"",""content"":""hi""}]","false"`;
@@ -723,20 +895,26 @@ describe("BulkUploadTestsModal", () => {
 
     it("submits an evaluator-based upload with the resolved evaluators payload", async () => {
       (global.fetch as jest.Mock).mockImplementation((url: string) => {
-        if (String(url).includes("/evaluators")) return jsonResponse(EVALUATORS_RESPONSE) as any;
-        if (String(url).includes("/tests/bulk")) return jsonResponse({ created: 1 }) as any;
+        if (String(url).includes("/evaluators"))
+          return jsonResponse(EVALUATORS_RESPONSE) as any;
+        if (String(url).includes("/tests/bulk"))
+          return jsonResponse({ created: 1 }) as any;
         return jsonResponse({}) as any;
       });
       const user = setupUser();
       render(<BulkUploadTestsModal {...defaultProps()} />);
-      await selectTestType(user, "Next Reply");
+      await selectTestType(user, "Does the agent give the right reply?");
       await pickEvaluator(user, "Politeness");
-      await waitFor(() => expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument(),
+      );
 
       const csv = `name,conversation_history,Politeness
 "Greeting test","[{""role"":""user"",""content"":""hi""}]","true"`;
       await uploadFile(csv);
-      await waitFor(() => expect(screen.getByText(/ready to upload/)).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText(/ready to upload/)).toBeInTheDocument(),
+      );
 
       await user.click(screen.getByText(/Upload 1 test/));
       await waitFor(() =>
@@ -756,15 +934,21 @@ describe("BulkUploadTestsModal", () => {
     it("shows a fetch-error message when /evaluators fails", async () => {
       (global.fetch as jest.Mock).mockImplementation((url: string) => {
         if (String(url).includes("/evaluators")) {
-          return Promise.resolve({ ok: false, status: 500, json: async () => ({}) });
+          return Promise.resolve({
+            ok: false,
+            status: 500,
+            json: async () => ({}),
+          });
         }
         return jsonResponse({});
       });
       const user = setupUser();
       render(<BulkUploadTestsModal {...defaultProps()} />);
-      await selectTestType(user, "Next Reply");
+      await selectTestType(user, "Does the agent give the right reply?");
       await waitFor(() =>
-        expect(screen.getByText(/Failed to load evaluators/)).toBeInTheDocument(),
+        expect(
+          screen.getByText(/Failed to load evaluators/),
+        ).toBeInTheDocument(),
       );
     });
 
@@ -772,38 +956,327 @@ describe("BulkUploadTestsModal", () => {
       const { signOut } = jest.requireMock("next-auth/react");
       (global.fetch as jest.Mock).mockImplementation((url: string) => {
         if (String(url).includes("/evaluators")) {
-          return Promise.resolve({ ok: false, status: 401, json: async () => ({}) });
+          return Promise.resolve({
+            ok: false,
+            status: 401,
+            json: async () => ({}),
+          });
         }
         return jsonResponse({});
       });
       const user = setupUser();
       render(<BulkUploadTestsModal {...defaultProps()} />);
-      await selectTestType(user, "Next Reply");
+      await selectTestType(user, "Does the agent give the right reply?");
       await waitFor(() => expect(signOut).toHaveBeenCalled());
     });
 
     it("downloads the sample CSV tailored to the selected evaluators", async () => {
       const user = setupUser();
       render(<BulkUploadTestsModal {...defaultProps()} />);
-      await selectTestType(user, "Next Reply");
+      await selectTestType(user, "Does the agent give the right reply?");
       await pickEvaluator(user, "Helpfulness");
-      await waitFor(() => expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument(),
+      );
       await user.click(screen.getByText("download the sample CSV"));
       expect((global as any).URL.createObjectURL).toHaveBeenCalled();
     });
 
-    it("filters evaluators by the conversation evaluator_type for Conversation uploads", async () => {
+    it("downloads the guidelines PDF for Agent Response, with a conversation_history column", async () => {
       const user = setupUser();
       render(<BulkUploadTestsModal {...defaultProps()} />);
-      await selectTestType(user, "Conversation");
-      await waitFor(() => expect(global.fetch).toHaveBeenCalledWith(
-        expect.stringContaining("/evaluators"),
-        expect.any(Object),
-      ));
+      await selectTestType(user, "Does the agent give the right reply?");
+      await pickEvaluator(user, "Helpfulness");
+      await waitFor(() =>
+        expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument(),
+      );
+      await user.click(screen.getByText("Download CSV format guidelines"));
+      const call = (generateGuidelinesPdf as jest.Mock).mock.calls[0][0];
+      expect(call.title).toBe("Bulk upload — Agent Response tests");
+      expect(
+        call.columns.some((c: any) => c.name === "conversation_history"),
+      ).toBe(true);
+      expect(call.columns.some((c: any) => c.name === "input")).toBe(false);
+    });
+  });
+
+  describe("agentNature: general", () => {
+    it("hides Conversation and asks about the answer, not the reply", () => {
+      render(
+        <BulkUploadTestsModal {...defaultProps({ agentNature: "general" })} />,
+      );
+      expect(screen.queryByText("Conversation test")).not.toBeInTheDocument();
+      expect(
+        screen.getByText("Does the agent give the right answer?"),
+      ).toBeInTheDocument();
+      // The example panel next to the options describes a single input and
+      // output, not a conversation.
+      expect(screen.getByText("Input")).toBeInTheDocument();
+      expect(screen.getByText("Agent's output")).toBeInTheDocument();
+      expect(
+        screen.getByText("Does the agent use the right tool?"),
+      ).toBeInTheDocument();
+    });
+
+    it("asks about the reply when agentNature is omitted", () => {
+      render(<BulkUploadTestsModal {...defaultProps()} />);
+      expect(
+        screen.getByText("Does the agent give the right reply?"),
+      ).toBeInTheDocument();
+      // Conversation is hidden for every agent, not just general ones.
+      expect(screen.queryByText("Conversation test")).not.toBeInTheDocument();
+    });
+  });
+
+  describe("Output (general agent) uploads", () => {
+    const GENERAL_EVALUATORS_RESPONSE = {
+      items: [
+        {
+          uuid: "eval-4",
+          name: "OutputQuality",
+          slug: "output-quality",
+          evaluator_type: "llm-general",
+          live_version: { variables: [] },
+        },
+      ],
+    };
+
+    beforeEach(() => {
+      (global.fetch as jest.Mock).mockImplementation((url: string) => {
+        if (String(url).includes("/evaluators"))
+          return jsonResponse(GENERAL_EVALUATORS_RESPONSE) as any;
+        if (String(url).includes("/tests/bulk"))
+          return jsonResponse({ created: 1 }) as any;
+        return jsonResponse({}) as any;
+      });
+    });
+
+    async function pickGeneralEvaluator(user: ReturnType<typeof setupUser>) {
       const trigger = screen.getByText("Select one or more evaluators");
       await user.click(trigger);
-      await waitFor(() => expect(screen.getByText("ConvoQuality")).toBeInTheDocument());
-      expect(screen.queryByText("Helpfulness")).not.toBeInTheDocument();
+      await waitFor(() =>
+        expect(screen.getByText("OutputQuality")).toBeInTheDocument(),
+      );
+      await user.click(screen.getByText("OutputQuality"));
+      await user.click(document.body);
+    }
+
+    it("fetches the llm-general evaluator type and shows an input column, not conversation_history, in the guidelines", async () => {
+      const user = setupUser();
+      render(
+        <BulkUploadTestsModal {...defaultProps({ agentNature: "general" })} />,
+      );
+      await selectTestType(user, "Does the agent give the right answer?");
+      await waitFor(() =>
+        expect(global.fetch).toHaveBeenCalledWith(
+          expect.stringContaining("/evaluators"),
+          expect.any(Object),
+        ),
+      );
+      await pickGeneralEvaluator(user);
+      await waitFor(() =>
+        expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument(),
+      );
+      await user.click(screen.getByText("Download CSV format guidelines"));
+      const call = (generateGuidelinesPdf as jest.Mock).mock.calls[0][0];
+      expect(call.columns.some((c: any) => c.name === "input")).toBe(true);
+      expect(
+        call.columns.some((c: any) => c.name === "conversation_history"),
+      ).toBe(false);
+    });
+
+    it("parses a row with input into { input, evaluators } and sends type general", async () => {
+      const user = setupUser();
+      render(
+        <BulkUploadTestsModal {...defaultProps({ agentNature: "general" })} />,
+      );
+      await selectTestType(user, "Does the agent give the right answer?");
+      await pickGeneralEvaluator(user);
+      await waitFor(() =>
+        expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument(),
+      );
+
+      const csv = `name,input,OutputQuality\n"Summary test","Summarize this","true"`;
+      await uploadFile(csv);
+      await waitFor(() =>
+        expect(screen.getByText(/ready to upload/)).toBeInTheDocument(),
+      );
+      expect(screen.getByText("Summary test")).toBeInTheDocument();
+
+      await user.click(screen.getByText(/Upload 1 test/));
+      await waitFor(() =>
+        expect(global.fetch).toHaveBeenCalledWith(
+          expect.stringContaining("/tests/bulk"),
+          expect.any(Object),
+        ),
+      );
+      const bulkCall = (global.fetch as jest.Mock).mock.calls.find((c) =>
+        String(c[0]).includes("/tests/bulk"),
+      );
+      const body = JSON.parse(bulkCall[1].body);
+      expect(body.type).toBe("general");
+      expect(body.tests[0]).toEqual({
+        name: "Summary test",
+        input: "Summarize this",
+        evaluators: [{ evaluator_uuid: "eval-4" }],
+      });
+    });
+
+    it("downloads a sample CSV for a general agent (input column, not conversation JSON)", async () => {
+      const user = setupUser();
+      render(
+        <BulkUploadTestsModal {...defaultProps({ agentNature: "general" })} />,
+      );
+      await selectTestType(user, "Does the agent give the right answer?");
+      await pickGeneralEvaluator(user);
+      await waitFor(() =>
+        expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument(),
+      );
+      await user.click(screen.getByText("download the sample CSV"));
+      expect((global as any).URL.createObjectURL).toHaveBeenCalled();
+    });
+
+    it("shows a per-row error for missing input, the same way a missing conversation history fails", async () => {
+      const user = setupUser();
+      render(
+        <BulkUploadTestsModal {...defaultProps({ agentNature: "general" })} />,
+      );
+      await selectTestType(user, "Does the agent give the right answer?");
+      await pickGeneralEvaluator(user);
+      await waitFor(() =>
+        expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument(),
+      );
+
+      const csv = `name,input,OutputQuality\n"Summary test","","true"`;
+      await uploadFile(csv);
+      await waitFor(() =>
+        expect(screen.getByText(/missing input/)).toBeInTheDocument(),
+      );
+    });
+  });
+
+  describe("Tool call uploads (general agent)", () => {
+    async function openGeneralToolCallDropzone(
+      user: ReturnType<typeof setupUser>,
+    ) {
+      render(
+        <BulkUploadTestsModal {...defaultProps({ agentNature: "general" })} />,
+      );
+      await selectTestType(user, "Does the agent use the right tool?");
+      await waitFor(() =>
+        expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument(),
+      );
+    }
+
+    it("shows an input column, not conversation_history, in the guidelines", async () => {
+      const user = setupUser();
+      await openGeneralToolCallDropzone(user);
+      await user.click(screen.getByText("Download CSV format guidelines"));
+      const call = (generateGuidelinesPdf as jest.Mock).mock.calls[0][0];
+      expect(call.columns.map((c: any) => c.name)).toEqual([
+        "name",
+        "input",
+        "tool_calls",
+      ]);
+    });
+
+    it("parses a row with input + tool_calls and posts type tool_call with input only", async () => {
+      const user = setupUser();
+      await openGeneralToolCallDropzone(user);
+      const csv = `name,input,tool_calls
+"Book room test","Book room 101 for tomorrow","[{""tool"":""book_room"",""arguments"":{},""accept_any_arguments"":true}]"`;
+      await uploadFile(csv);
+      await waitFor(() =>
+        expect(screen.getByText("Found 1 test")).toBeInTheDocument(),
+      );
+      expect(
+        screen.getByText("Book room 101 for tomorrow"),
+      ).toBeInTheDocument();
+
+      await user.click(screen.getByText(/Upload 1 test/));
+      await waitFor(() =>
+        expect(global.fetch).toHaveBeenCalledWith(
+          expect.stringContaining("/tests/bulk"),
+          expect.any(Object),
+        ),
+      );
+      const bulkCall = (global.fetch as jest.Mock).mock.calls.find((c) =>
+        String(c[0]).includes("/tests/bulk"),
+      );
+      const body = JSON.parse(bulkCall[1].body);
+      expect(body.type).toBe("tool_call");
+      expect(body.tests[0]).toEqual({
+        name: "Book room test",
+        input: "Book room 101 for tomorrow",
+        tool_calls: [
+          { tool: "book_room", arguments: {}, accept_any_arguments: true },
+        ],
+      });
+      expect(body.tests[0]).not.toHaveProperty("conversation_history");
+    });
+
+    it("rejects a CSV that still carries conversation_history", async () => {
+      const user = setupUser();
+      await openGeneralToolCallDropzone(user);
+      const csv = `name,conversation_history,tool_calls
+"Book room test","[{""role"":""user"",""content"":""hi""}]","[{""tool"":""book_room"",""arguments"":{},""accept_any_arguments"":true}]"`;
+      await uploadFile(csv);
+      await waitFor(() =>
+        expect(
+          screen.getByText(/Missing required columns/),
+        ).toBeInTheDocument(),
+      );
+      expect(
+        screen.getByText(/Missing required columns: input/),
+      ).toBeInTheDocument();
+    });
+
+    it("fails the row when input is blank", async () => {
+      const user = setupUser();
+      await openGeneralToolCallDropzone(user);
+      const csv = `name,input,tool_calls
+"Book room test","","[{""tool"":""book_room"",""arguments"":{},""accept_any_arguments"":true}]"`;
+      await uploadFile(csv);
+      await waitFor(() =>
+        expect(screen.getByText(/Row 1: missing input/)).toBeInTheDocument(),
+      );
+    });
+  });
+
+  describe("Tool call uploads (conversation agent) stay unchanged", () => {
+    it("posts conversation_history and no input", async () => {
+      const user = setupUser();
+      render(<BulkUploadTestsModal {...defaultProps()} />);
+      await selectTestType(user, "Does the agent use the right tool?");
+      await waitFor(() =>
+        expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument(),
+      );
+      const csv = `name,conversation_history,tool_calls
+"Book room test","[{""role"":""user"",""content"":""hi""}]","[{""tool"":""book_room"",""arguments"":{},""accept_any_arguments"":true}]"`;
+      await uploadFile(csv);
+      await waitFor(() =>
+        expect(screen.getByText("Found 1 test")).toBeInTheDocument(),
+      );
+      await user.click(screen.getByText(/Upload 1 test/));
+      await waitFor(() =>
+        expect(global.fetch).toHaveBeenCalledWith(
+          expect.stringContaining("/tests/bulk"),
+          expect.any(Object),
+        ),
+      );
+      const bulkCall = (global.fetch as jest.Mock).mock.calls.find((c) =>
+        String(c[0]).includes("/tests/bulk"),
+      );
+      const body = JSON.parse(bulkCall[1].body);
+      expect(body.type).toBe("tool_call");
+      expect(body.tests[0]).toEqual({
+        name: "Book room test",
+        conversation_history: [{ role: "user", content: "hi" }],
+        tool_calls: [
+          { tool: "book_room", arguments: {}, accept_any_arguments: true },
+        ],
+      });
+      expect(body.tests[0]).not.toHaveProperty("input");
     });
   });
 
@@ -811,15 +1284,19 @@ describe("BulkUploadTestsModal", () => {
     it("rejects a CSV with more than 500 rows", async () => {
       const user = setupUser();
       render(<BulkUploadTestsModal {...defaultProps()} />);
-      await selectTestType(user, "Tool Call");
-      await waitFor(() => expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument());
+      await selectTestType(user, "Does the agent use the right tool?");
+      await waitFor(() =>
+        expect(screen.getByText(/Drag and drop a CSV/)).toBeInTheDocument(),
+      );
 
       const header = "name,conversation_history,tool_calls\n";
       const row = `"Test","[{""role"":""user"",""content"":""hi""}]","[{""tool"":""book_room""}]"\n`;
       const csv = header + row.repeat(501);
       await uploadFile(csv);
       await waitFor(() =>
-        expect(screen.getByText(/the maximum is 500 tests per upload/)).toBeInTheDocument(),
+        expect(
+          screen.getByText(/the maximum is 500 tests per upload/),
+        ).toBeInTheDocument(),
       );
     });
   });

@@ -2,13 +2,14 @@
 import { reportError } from "@/lib/reportError";
 
 import React, { useState, useEffect, useRef, useMemo } from "react";
-import Link from "next/link";
+import { Link } from "@/lib/nav";
 import { signOut } from "next-auth/react";
 import { useAccessToken } from "@/hooks";
 import { getDefaultHeaders, unwrapList } from "@/lib/api";
 import Papa from "papaparse";
 import { MultiAgentPicker } from "@/components/AgentPicker";
 import { MultiSelectPicker } from "@/components/MultiSelectPicker";
+import { TestTypePicker, type TestTab } from "@/components/TestTypePicker";
 import {
   ChatHistoryPreview,
   generateGuidelinesPdf,
@@ -36,7 +37,11 @@ const CONVERSATION_EVALUATOR_TYPE = "conversation";
 
 type ParsedTest = {
   name: string;
-  conversation_history: string;
+  // Present for conversation-agent rows (Agent Response / conversation / tool
+  // call). Absent for general-agent rows (Agent Response and tool call), which
+  // carry `input` instead — a plain string, not JSON.
+  conversation_history?: string;
+  input?: string;
   evaluators?: EvaluatorRefPayload[];
   tool_calls?: string;
 };
@@ -65,6 +70,15 @@ type BulkUploadTestsModalProps = {
    * Used by the agent page's Tests tab.
    */
   lockedAgentUuid?: string;
+  /**
+   * Whether the agent this modal is uploading tests for holds an ongoing
+   * conversation ("conversation", the default) or takes one input and
+   * produces one output ("general"). A general agent has no conversation to
+   * grade, so the "Conversation" test type is hidden; the "Agent Response"
+   * option stays, with a different description and CSV column (see the
+   * type-option list below).
+   */
+  agentNature?: "conversation" | "general";
 };
 
 // Column header for an evaluator variable in the response-type CSV. We
@@ -108,7 +122,10 @@ function csvEscape(s: string): string {
 // then one column per variable across all selected evaluators (in the
 // order the user picked them). Evaluators with no variables don't add
 // any columns — they still get attached to every test on submit.
-function buildResponseSampleCsv(selected: LLMEvaluatorOption[]): string {
+function buildResponseSampleCsv(
+  selected: LLMEvaluatorOption[],
+  isGeneral: boolean,
+): string {
   // Ordered column descriptors: each evaluator contributes an "include"
   // boolean column followed by one column per variable. This keeps an
   // evaluator's flag adjacent to its variable values in the sheet.
@@ -123,25 +140,42 @@ function buildResponseSampleCsv(selected: LLMEvaluatorOption[]): string {
     }
   }
 
-  const rows = [
-    {
-      name: "Greeting test",
-      conversation: [
-        { role: "assistant", content: "Hello, how can I help you today?" },
-        { role: "user", content: "What is your return policy?" },
-      ],
-      sampleValue:
-        "The agent should clearly explain the return policy in a helpful and friendly tone",
-    },
-    {
-      name: "Billing question",
-      conversation: [
-        { role: "user", content: "I was charged twice for my order" },
-      ],
-      sampleValue:
-        "The agent should apologize and offer to investigate the duplicate charge",
-    },
-  ];
+  // General-agent rows have no conversation — just a plain-text `input`
+  // string — while conversation-based rows carry a JSON `conversation`
+  // array under `conversation_history`.
+  const rows = isGeneral
+    ? [
+        {
+          name: "Summary test",
+          input: "Summarize this article: The city council voted today to...",
+          sampleValue:
+            "The summary should be concise and capture the key facts",
+        },
+        {
+          name: "Translation test",
+          input: "Translate 'Good morning' to French",
+          sampleValue: "The translation should be accurate and natural",
+        },
+      ]
+    : [
+        {
+          name: "Greeting test",
+          conversation: [
+            { role: "assistant", content: "Hello, how can I help you today?" },
+            { role: "user", content: "What is your return policy?" },
+          ],
+          sampleValue:
+            "The agent should clearly explain the return policy in a helpful and friendly tone",
+        },
+        {
+          name: "Billing question",
+          conversation: [
+            { role: "user", content: "I was charged twice for my order" },
+          ],
+          sampleValue:
+            "The agent should apologize and offer to investigate the duplicate charge",
+        },
+      ];
 
   // When the user picked 2+ evaluators, demonstrate per-row selection by
   // excluding the last evaluator from the second sample row (flag "false"
@@ -152,7 +186,7 @@ function buildResponseSampleCsv(selected: LLMEvaluatorOption[]): string {
 
   const headerCells = [
     "name",
-    "conversation_history",
+    isGeneral ? "input" : "conversation_history",
     ...columns.map((c) =>
       csvEscape(
         c.kind === "include"
@@ -165,7 +199,9 @@ function buildResponseSampleCsv(selected: LLMEvaluatorOption[]): string {
     const isDemoRow = rowIdx === 1 && demoExcludedEvalName !== null;
     return [
       csvEscape(r.name),
-      csvEscape(JSON.stringify(r.conversation)),
+      "input" in r
+        ? csvEscape(r.input)
+        : csvEscape(JSON.stringify(r.conversation)),
       ...columns.map((c) => {
         const excluded = isDemoRow && c.evalName === demoExcludedEvalName;
         if (c.kind === "include") return csvEscape(excluded ? "false" : "true");
@@ -183,8 +219,21 @@ const SAMPLE_TOOL_CALL_CSV = `name,conversation_history,tool_calls
 "Nested address arguments","[{""role"":""user"",""content"":""Ship to 221B Baker Street, London, no second line""}]","[{""tool"":""create_shipment"",""arguments"":{""address"":{""line1"":{""match_type"":""exact"",""value"":""221B Baker Street""},""line2"":{""match_type"":""exact"",""value"":null},""city"":{""match_type"":""exact"",""value"":""London""}}}}]"
 "End the call","[{""role"":""assistant"",""content"":""Anything else?""},{""role"":""user"",""content"":""No that's all, thanks""}]","[{""tool"":""end_call"",""arguments"":{},""accept_any_arguments"":true}]"`;
 
+// Tool call sample for a general agent (one input, one output): same
+// `tool_calls` column, with the plain-text `input` column in place of the
+// JSON `conversation_history` one.
+const SAMPLE_GENERAL_TOOL_CALL_CSV = `name,input,tool_calls
+"Book room test","Book room 101 for tomorrow","[{""tool"":""book_room"",""arguments"":{""room"":{""match_type"":""exact"",""value"":""101""}},""accept_any_arguments"":false}]"
+"Weather lookup","What is the weather in Bangalore?","[{""tool"":""get_weather"",""arguments"":{},""accept_any_arguments"":true}]"
+"LLM-judged summary","Log a note that the customer was upset about the delayed delivery","[{""tool"":""log_note"",""arguments"":{""note"":{""match_type"":""llm_judge"",""criteria"":""The note should mention that the customer was upset about a delivery delay.""}}}]"`;
+
 const CONVERSATION_HISTORY_DESC =
   'A JSON array of chat messages that represents the conversation that has happened so far, before the agent\'s response is evaluated. Each message is an object with a "role" and "content" field.\n\nrole — either "user" or "assistant"\ncontent — the message said by that role';
+
+// Description for the `input` column used by general-agent (one input, one
+// output) Agent Response tests in place of `conversation_history`.
+const GENERAL_INPUT_DESC =
+  "A plain text string — the input given to the agent. Not JSON, just the text itself.";
 
 // Per-leaf matcher shapes available inside a tool-call `arguments` object.
 // These mirror the per-parameter match modes available in the single-test
@@ -247,11 +296,20 @@ const TOOL_CALL_FIELDS: GuidelineField[] = [
   },
 ];
 
+// The picker names the types the way the create test flow does; the upload
+// calls them what the backend calls them.
+const TEST_TYPE_FOR_TAB: Record<TestTab, TestType> = {
+  "next-reply": "response",
+  "tool-invocation": "tool_call",
+  conversation: "conversation",
+};
+
 export function BulkUploadTestsModal({
   isOpen,
   onClose,
   onSuccess,
   lockedAgentUuid,
+  agentNature = "conversation",
 }: BulkUploadTestsModalProps) {
   const backendAccessToken = useAccessToken();
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -261,9 +319,19 @@ export function BulkUploadTestsModal({
   const [testType, setTestType] = useState<TestType | null>(null);
   const isResponseType = testType === "response";
   const isConversationType = testType === "conversation";
-  // Both "Next Reply" (response) and "Conversation" use attached evaluators
+  // Both "Agent Response" (response) and "Conversation" use attached evaluators
   // rather than tool_calls — they share most of the response code path.
   const usesEvaluators = isResponseType || isConversationType;
+  // A general agent has no conversation — its "Agent Response" option takes a
+  // single plain-text input instead of a conversation history, and is
+  // graded by output-type evaluators.
+  const isGeneralResponse = isResponseType && agentNature === "general";
+  // A general agent's rows carry a plain-text `input` column instead of the
+  // JSON `conversation_history` column, for BOTH the Agent Response and the
+  // tool call type. The test type sent to the backend is unaffected: a tool
+  // call test stays `tool_call`, and the two shapes are told apart by whether
+  // the row carries `input` or `conversation_history` (exactly one of them).
+  const usesPlainInput = agentNature === "general";
   const [csvFile, setCsvFile] = useState<File | null>(null);
   const [parsedTests, setParsedTests] = useState<ParsedTest[]>([]);
   const [parseError, setParseError] = useState<string | null>(null);
@@ -344,7 +412,7 @@ export function BulkUploadTestsModal({
     }
   }, [isOpen]);
 
-  // Fetch the evaluators list as soon as the user picks "Next Reply" or
+  // Fetch the evaluators list as soon as the user picks "Agent Response" or
   // "Conversation" so we can validate the CSV against it. We only need it
   // for evaluator-based uploads, so don't preload it on modal open — keeps
   // the round-trip off the path for users who only ever do tool-call uploads.
@@ -388,7 +456,11 @@ export function BulkUploadTestsModal({
         }>(await response.json());
 
         const wanted =
-          testType === "conversation" ? CONVERSATION_EVALUATOR_TYPE : "llm";
+          testType === "conversation"
+            ? CONVERSATION_EVALUATOR_TYPE
+            : agentNature === "general"
+              ? "llm-general"
+              : "llm";
         const llm: LLMEvaluatorOption[] = raw
           .filter((e) => e.evaluator_type === wanted)
           .map((e) => ({
@@ -416,6 +488,7 @@ export function BulkUploadTestsModal({
     isOpen,
     backendAccessToken,
     testType,
+    agentNature,
     evaluatorsFetched,
     evaluatorsLoading,
   ]);
@@ -539,16 +612,22 @@ export function BulkUploadTestsModal({
     if (usesEvaluators) {
       const columns: GuidelineColumn[] = [
         { name: "name", description: "A unique test name." },
-        {
-          name: "conversation_history",
-          description: isConversationType
-            ? `${CONVERSATION_HISTORY_DESC}\n\nThe conversation should end with a user message. On run, the agent generates its reply to that message and the full conversation (history plus the generated reply) is graded as a whole.`
-            : CONVERSATION_HISTORY_DESC,
-          example: `[
+        usesPlainInput
+          ? {
+              name: "input",
+              description: GENERAL_INPUT_DESC,
+              example: '"Summarize this article: ..."',
+            }
+          : {
+              name: "conversation_history",
+              description: isConversationType
+                ? `${CONVERSATION_HISTORY_DESC}\n\nThe conversation should end with a user message. On run, the agent generates its reply to that message and the full conversation (history plus the generated reply) is graded as a whole.`
+                : CONVERSATION_HISTORY_DESC,
+              example: `[
   {"role": "user", "content": "What is your return policy?"},
   {"role": "assistant", "content": "You can return any item within 30 days."}
 ]`,
-        },
+            },
       ];
       for (const e of committedEvaluators) {
         columns.push({
@@ -573,7 +652,7 @@ export function BulkUploadTestsModal({
       return {
         title: isConversationType
           ? "Bulk upload — Conversation tests"
-          : "Bulk upload — Next reply tests",
+          : "Bulk upload — Agent Response tests",
         intro:
           "Upload a CSV with the following columns. Each row creates one test.",
         columns,
@@ -591,13 +670,19 @@ export function BulkUploadTestsModal({
             "A unique name for the test. This must be different from every other test in the CSV and from any test you have already created.",
           example: '"Book room test"',
         },
-        {
-          name: "conversation_history",
-          description: `${CONVERSATION_HISTORY_DESC}\n\nThe conversation should end with a user message, since the test evaluates which tools the agent calls after this conversation.`,
-          example: `[
+        usesPlainInput
+          ? {
+              name: "input",
+              description: GENERAL_INPUT_DESC,
+              example: '"Book room 101 for tomorrow"',
+            }
+          : {
+              name: "conversation_history",
+              description: `${CONVERSATION_HISTORY_DESC}\n\nThe conversation should end with a user message, since the test evaluates which tools the agent calls after this conversation.`,
+              example: `[
   {"role": "user", "content": "I want to book room 101 for tomorrow"}
 ]`,
-        },
+            },
         {
           name: "tool_calls",
           description:
@@ -633,7 +718,7 @@ export function BulkUploadTestsModal({
     const filename = isConversationType
       ? "conversation_tests_csv_guidelines.pdf"
       : isResponseType
-        ? "next_reply_tests_csv_guidelines.pdf"
+        ? "llm_response_tests_csv_guidelines.pdf"
         : "tool_call_tests_csv_guidelines.pdf";
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
@@ -650,14 +735,14 @@ export function BulkUploadTestsModal({
 
     if (usesEvaluators) {
       // Single-CSV download tailored to the user's selected evaluators.
-      const csv = buildResponseSampleCsv(committedEvaluators);
+      const csv = buildResponseSampleCsv(committedEvaluators, usesPlainInput);
       const blob = new Blob([csv], { type: "text/csv" });
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url;
       link.download = isConversationType
         ? "sample_conversation_tests.csv"
-        : "sample_next_reply_tests.csv";
+        : "sample_llm_response_tests.csv";
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
@@ -665,7 +750,10 @@ export function BulkUploadTestsModal({
       return;
     }
 
-    const blob = new Blob([SAMPLE_TOOL_CALL_CSV], { type: "text/csv" });
+    const blob = new Blob(
+      [usesPlainInput ? SAMPLE_GENERAL_TOOL_CALL_CSV : SAMPLE_TOOL_CALL_CSV],
+      { type: "text/csv" },
+    );
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -730,9 +818,10 @@ export function BulkUploadTestsModal({
         }
 
         const headers = Object.keys(data[0]);
+        const inputColumn = usesPlainInput ? "input" : "conversation_history";
         const baseColumns = usesEvaluators
-          ? ["name", "conversation_history"]
-          : ["name", "conversation_history", "tool_calls"];
+          ? ["name", inputColumn]
+          : ["name", inputColumn, "tool_calls"];
         const variableColumns: {
           evaluator: LLMEvaluatorOption;
           varName: string;
@@ -788,30 +877,37 @@ export function BulkUploadTestsModal({
             return;
           }
 
-          if (!row.conversation_history?.trim()) {
-            errors.push(`Row ${rowNum}: missing conversation_history`);
-            return;
-          }
+          if (usesPlainInput) {
+            if (!row.input?.trim()) {
+              errors.push(`Row ${rowNum}: missing input`);
+              return;
+            }
+          } else {
+            if (!row.conversation_history?.trim()) {
+              errors.push(`Row ${rowNum}: missing conversation_history`);
+              return;
+            }
 
-          // `parseJsonLenient` first attempts a vanilla JSON.parse and only
-          // falls back to smart-quote sanitisation if that fails — so
-          // legitimate curly quotes inside conversation content (e.g. a
-          // user message containing `She said "hello"`) are preserved
-          // whenever the file already parses cleanly. Eagerly rewriting
-          // the row up front would corrupt that case.
-          try {
-            const history = parseJsonLenient(row.conversation_history);
-            if (!Array.isArray(history)) {
+            // `parseJsonLenient` first attempts a vanilla JSON.parse and only
+            // falls back to smart-quote sanitisation if that fails — so
+            // legitimate curly quotes inside conversation content (e.g. a
+            // user message containing `She said "hello"`) are preserved
+            // whenever the file already parses cleanly. Eagerly rewriting
+            // the row up front would corrupt that case.
+            try {
+              const history = parseJsonLenient(row.conversation_history);
+              if (!Array.isArray(history)) {
+                errors.push(
+                  `Row ${rowNum}: conversation_history must be a JSON array`,
+                );
+                return;
+              }
+            } catch {
               errors.push(
-                `Row ${rowNum}: conversation_history must be a JSON array`,
+                `Row ${rowNum}: conversation_history is not valid JSON`,
               );
               return;
             }
-          } catch {
-            errors.push(
-              `Row ${rowNum}: conversation_history is not valid JSON`,
-            );
-            return;
           }
 
           if (usesEvaluators) {
@@ -872,7 +968,7 @@ export function BulkUploadTestsModal({
             }
             if (rowFailed) return;
 
-            // Next Reply / Conversation tests are graded by their evaluators,
+            // Agent Response / Conversation tests are graded by their evaluators,
             // so a row that excluded all of them can't be scored.
             if (refs.length === 0) {
               errors.push(
@@ -883,7 +979,9 @@ export function BulkUploadTestsModal({
 
             tests.push({
               name: row.name.trim(),
-              conversation_history: row.conversation_history.trim(),
+              ...(usesPlainInput
+                ? { input: row.input.trim() }
+                : { conversation_history: row.conversation_history.trim() }),
               evaluators: refs,
             });
           } else {
@@ -933,7 +1031,9 @@ export function BulkUploadTestsModal({
 
             tests.push({
               name: row.name.trim(),
-              conversation_history: row.conversation_history.trim(),
+              ...(usesPlainInput
+                ? { input: row.input.trim() }
+                : { conversation_history: row.conversation_history.trim() }),
               tool_calls: row.tool_calls.trim(),
             });
           }
@@ -1008,36 +1108,47 @@ export function BulkUploadTestsModal({
       }
 
       const tests = parsedTests.map((test) => {
-        const conversation_history = parseJsonLenient(
-          test.conversation_history,
-        );
-
         if (usesEvaluators) {
           // Send the resolved EvaluatorRefPayload[] (same shape as the
           // single-test POST /tests `evaluators` field). The legacy
           // `criteria` field is no longer sent — its value lives inside
           // `variable_values.criteria` on the attached default evaluator
           // when the user provided a plain-string evaluators cell.
+          if (usesPlainInput) {
+            return {
+              name: test.name,
+              input: test.input!,
+              evaluators: test.evaluators ?? [],
+            };
+          }
           return {
             name: test.name,
-            conversation_history,
+            conversation_history: parseJsonLenient(test.conversation_history!),
             evaluators: test.evaluators ?? [],
           };
         } else {
           const tool_calls = parseJsonLenient(test.tool_calls!);
+          // Exactly one of `input` / `conversation_history` may be sent; the
+          // backend rejects a tool call item carrying both or neither.
           return {
             name: test.name,
-            conversation_history,
+            ...(usesPlainInput
+              ? { input: test.input! }
+              : {
+                  conversation_history: parseJsonLenient(
+                    test.conversation_history!,
+                  ),
+                }),
             tool_calls,
           };
         }
       });
 
       const body: {
-        type: TestType;
+        type: TestType | "general";
         tests: typeof tests;
         agent_uuids?: string[];
-      } = { type: testType, tests };
+      } = { type: isGeneralResponse ? "general" : testType, tests };
       if (lockedAgentUuid) {
         body.agent_uuids = [lockedAgentUuid];
       } else if (selectedAgentUuids.length > 0) {
@@ -1281,6 +1392,24 @@ export function BulkUploadTestsModal({
 
   if (!isOpen) return null;
 
+  // First step: the same picker the create test flow opens on. It is shown
+  // until a type is chosen, then the upload steps take over — the type is
+  // fixed for this upload, the way it is fixed for a created test.
+  if (testType === null) {
+    return (
+      <div className="fixed inset-0 z-50 flex items-center justify-center">
+        {/* Backdrop is non-dismissing here too — see the note below. */}
+        <div className="absolute inset-0 bg-black/50 backdrop-blur-sm" />
+        <TestTypePicker
+          title="Bulk upload tests"
+          agentNature={agentNature}
+          onNext={(tab) => setTestType(TEST_TYPE_FOR_TAB[tab])}
+          onClose={onClose}
+        />
+      </div>
+    );
+  }
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center">
       {/* Backdrop is non-dismissing: clicking outside must NOT close the
@@ -1323,81 +1452,6 @@ export function BulkUploadTestsModal({
           ref={dialogBodyRef}
           className="flex-1 overflow-y-auto px-6 py-5 space-y-6"
         >
-          {/* Step 1: Test Type — two side-by-side option cards so the
-              one-line description sits next to each title, helping the
-              user pick before clicking. Selected card uses the same
-              filled-foreground look the old segmented toggle had. */}
-          <div>
-            <label className="block text-sm font-medium text-foreground mb-3">
-              Select the type of test
-            </label>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 w-full max-w-3xl">
-              {[
-                {
-                  value: "response" as const,
-                  label: "Next Reply",
-                  description:
-                    "Evaluate the agent's response given a conversation history",
-                },
-                {
-                  value: "tool_call" as const,
-                  label: "Tool Call",
-                  description:
-                    "Check whether the agent invokes the correct tool with the correct arguments",
-                },
-                {
-                  value: "conversation" as const,
-                  label: "Conversation",
-                  description:
-                    "Generate the agent's reply, then grade the full conversation",
-                },
-              ].map((opt) => {
-                const isSelected = testType === opt.value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() => {
-                      setTestType(opt.value);
-                      setCsvFile(null);
-                      setParsedTests([]);
-                      setParseError(null);
-                      setUploadError(null);
-                      setPendingFile(null);
-                      setSelectedEvaluators([]);
-                      setCommittedEvaluators([]);
-                      // Reset cached evaluator list so the next-reply ↔
-                      // conversation switch re-fetches with the right
-                      // evaluator_type filter.
-                      setAvailableLLMEvaluators([]);
-                      setEvaluatorsFetched(false);
-                      setEvaluatorsFetchError(null);
-                      if (fileInputRef.current) fileInputRef.current.value = "";
-                    }}
-                    className={`text-left px-4 py-3 rounded-lg border transition-colors cursor-pointer ${
-                      isSelected
-                        ? "bg-foreground text-background border-foreground"
-                        : "bg-background border-border hover:bg-muted/50"
-                    }`}
-                  >
-                    <div className="text-sm font-medium mb-0.5">
-                      {opt.label}
-                    </div>
-                    <div
-                      className={`text-xs leading-snug ${
-                        isSelected
-                          ? "text-background/80"
-                          : "text-muted-foreground"
-                      }`}
-                    >
-                      {opt.description}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
           {/* Step 1.5: Evaluator picker — response uploads only.
               The CSV format depends on which evaluators (and which of
               their variables) the user wants to attach, so we ask for
@@ -1410,9 +1464,10 @@ export function BulkUploadTestsModal({
               </label>
               <p className="text-xs text-muted-foreground mb-3">
                 Every test gets all of these by default. To attach an evaluator
-                to only some rows, set its <code className="font-mono">true</code>
-                /<code className="font-mono">false</code> column in the CSV
-                (each test must keep at least one).
+                to only some rows, set its{" "}
+                <code className="font-mono">true</code>/
+                <code className="font-mono">false</code> column in the CSV (each
+                test must keep at least one).
               </p>
               {evaluatorsFetchError && (
                 <p className="text-xs text-red-500 mb-2">
@@ -1704,7 +1759,7 @@ export function BulkUploadTestsModal({
                               Name
                             </div>
                             <div className="text-xs font-medium text-muted-foreground">
-                              Chat history
+                              {usesPlainInput ? "Input" : "Chat history"}
                             </div>
                             <div className="text-xs font-medium text-muted-foreground">
                               Evaluators
@@ -1722,14 +1777,16 @@ export function BulkUploadTestsModal({
                           <div className="divide-y divide-border">
                             {parsedTests.slice(0, 50).map((test, idx) => {
                               let turns: TurnObject[] = [];
-                              try {
-                                const parsed = JSON.parse(
-                                  test.conversation_history,
-                                );
-                                if (Array.isArray(parsed)) turns = parsed;
-                              } catch {
-                                // Parsed-tests entries already passed JSON
-                                // validation; this is a defensive fallback.
+                              if (!usesPlainInput) {
+                                try {
+                                  const parsed = JSON.parse(
+                                    test.conversation_history!,
+                                  );
+                                  if (Array.isArray(parsed)) turns = parsed;
+                                } catch {
+                                  // Parsed-tests entries already passed JSON
+                                  // validation; this is a defensive fallback.
+                                }
                               }
                               const valuesByKey = new Map<string, string>();
                               const attachedUuids = new Set<string>();
@@ -1745,9 +1802,7 @@ export function BulkUploadTestsModal({
                                   );
                                 }
                               }
-                              const attachedNames = (
-                                test.evaluators ?? []
-                              ).map(
+                              const attachedNames = (test.evaluators ?? []).map(
                                 (ref) =>
                                   evaluatorNameByUuid.get(ref.evaluator_uuid) ??
                                   ref.evaluator_uuid,
@@ -1765,7 +1820,13 @@ export function BulkUploadTestsModal({
                                     {test.name}
                                   </div>
                                   <div className="min-w-0">
-                                    <ChatHistoryPreview turns={turns} />
+                                    {usesPlainInput ? (
+                                      <span className="line-clamp-3 break-words">
+                                        {test.input}
+                                      </span>
+                                    ) : (
+                                      <ChatHistoryPreview turns={turns} />
+                                    )}
                                   </div>
                                   <div className="min-w-0 flex flex-wrap gap-1 content-start">
                                     {attachedNames.length > 0 ? (
@@ -1860,7 +1921,7 @@ export function BulkUploadTestsModal({
                             Name
                           </th>
                           <th className="px-3 py-2 font-medium min-w-[240px]">
-                            Conversation history
+                            {usesPlainInput ? "Input" : "Conversation history"}
                           </th>
                           <th className="px-3 py-2 font-medium min-w-[240px]">
                             Expected tool calls
@@ -1880,8 +1941,14 @@ export function BulkUploadTestsModal({
                               {test.name}
                             </td>
                             <td className="px-3 py-2 text-foreground">
-                              {renderConversationHistory(
-                                test.conversation_history,
+                              {usesPlainInput ? (
+                                <span className="line-clamp-3 break-words">
+                                  {test.input}
+                                </span>
+                              ) : (
+                                renderConversationHistory(
+                                  test.conversation_history!,
+                                )
                               )}
                             </td>
                             <td className="px-3 py-2 text-foreground">
@@ -1907,26 +1974,26 @@ export function BulkUploadTestsModal({
             parsedTests.length > 0 &&
             !lockedAgentUuid &&
             agentCount !== 0 && (
-            <div ref={assignAgentsSectionRef}>
-              <div className="flex items-center gap-2 mb-1">
-                <span className="text-sm font-medium text-foreground">
-                  Assign tests to agents
-                </span>
-                <span className="text-xs font-normal text-muted-foreground">
-                  (optional)
-                </span>
+              <div ref={assignAgentsSectionRef}>
+                <div className="flex items-center gap-2 mb-1">
+                  <span className="text-sm font-medium text-foreground">
+                    Assign tests to agents
+                  </span>
+                  <span className="text-xs font-normal text-muted-foreground">
+                    (optional)
+                  </span>
+                </div>
+                <p className="text-xs text-muted-foreground mb-3">
+                  Automatically link these tests to one or more agents but you
+                  can also attach them later
+                </p>
+                <MultiAgentPicker
+                  selectedAgentUuids={selectedAgentUuids}
+                  onToggleAgent={toggleAgentSelection}
+                  onAgentsLoaded={(agents) => setAgentCount(agents.length)}
+                />
               </div>
-              <p className="text-xs text-muted-foreground mb-3">
-                Automatically link these tests to one or more agents but you can
-                also attach them later
-              </p>
-              <MultiAgentPicker
-                selectedAgentUuids={selectedAgentUuids}
-                onToggleAgent={toggleAgentSelection}
-                onAgentsLoaded={(agents) => setAgentCount(agents.length)}
-              />
-            </div>
-          )}
+            )}
         </div>
 
         {/* Footer */}
@@ -1936,10 +2003,10 @@ export function BulkUploadTestsModal({
           )}
           {uploadWarnings && uploadWarnings.length > 0 && (
             <div className="mb-3 p-3 rounded-lg bg-yellow-500/10 border border-yellow-500/20">
-              <p className="text-sm font-medium text-yellow-500 mb-1">
+              <p className="text-sm font-medium text-yellow-700 dark:text-yellow-500 mb-1">
                 Tests created, but with warnings:
               </p>
-              <ul className="text-sm text-yellow-500 list-disc list-inside">
+              <ul className="text-sm text-yellow-700 dark:text-yellow-500 list-disc list-inside">
                 {uploadWarnings.map((warning, idx) => (
                   <li key={idx}>{warning}</li>
                 ))}

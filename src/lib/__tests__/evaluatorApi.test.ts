@@ -2,6 +2,7 @@ import { signOut } from "next-auth/react";
 import {
   isDefaultEvaluator,
   isOwnedEvaluator,
+  canDeleteEvaluator,
   getEvaluatorErrorMessage,
   isEvaluatorNameConflict,
   fetchAllEvaluators,
@@ -9,6 +10,8 @@ import {
   addEvaluatorsToAgent,
   detachEvaluatorFromAgent,
   deleteEvaluator,
+  deleteEvaluatorVersion,
+  supportsEvaluatorVariables,
   type EvaluatorData,
 } from "../evaluatorApi";
 import { clearAllRequestCaches } from "../requestCache";
@@ -26,13 +29,7 @@ function mockResponse(
     textBody?: string;
   } = {},
 ): Response {
-  const {
-    ok = true,
-    status = 200,
-    headers = {},
-    jsonBody,
-    textBody,
-  } = init;
+  const { ok = true, status = 200, headers = {}, jsonBody, textBody } = init;
   return {
     ok,
     status,
@@ -72,9 +69,7 @@ describe("isDefaultEvaluator", () => {
 
 describe("isOwnedEvaluator", () => {
   it("returns false for built-in defaults via is_default", () => {
-    expect(isOwnedEvaluator({ is_default: true } as EvaluatorData)).toBe(
-      false,
-    );
+    expect(isOwnedEvaluator({ is_default: true } as EvaluatorData)).toBe(false);
   });
 
   it("returns true for non-default evaluators via is_default", () => {
@@ -95,6 +90,26 @@ describe("isOwnedEvaluator", () => {
         owner_user_id: "org-1",
       } as EvaluatorData),
     ).toBe(true);
+  });
+});
+
+describe("canDeleteEvaluator", () => {
+  it("refuses only an evaluator that says it cannot be deleted", () => {
+    expect(canDeleteEvaluator({ is_protected: true })).toBe(false);
+  });
+
+  it("allows one that says it can", () => {
+    expect(canDeleteEvaluator({ is_protected: false })).toBe(true);
+  });
+
+  it("allows one that says nothing, so an older response cannot lock it", () => {
+    expect(canDeleteEvaluator({})).toBe(true);
+    expect(canDeleteEvaluator({ is_protected: null })).toBe(true);
+  });
+
+  it("is unrelated to whether it is an org default", () => {
+    expect(canDeleteEvaluator({ is_protected: true })).toBe(false);
+    expect(isDefaultEvaluator({ is_default: true })).toBe(true);
   });
 });
 
@@ -147,10 +162,7 @@ describe("isEvaluatorNameConflict", () => {
 
   it("returns false for other statuses or messages", () => {
     expect(
-      isEvaluatorNameConflict(
-        mockResponse({ status: 409 }),
-        "Something else",
-      ),
+      isEvaluatorNameConflict(mockResponse({ status: 409 }), "Something else"),
     ).toBe(false);
     expect(
       isEvaluatorNameConflict(
@@ -265,6 +277,35 @@ describe("fetch helpers", () => {
     await expect(deleteEvaluator("ev-3", "token")).rejects.toThrow("nope");
   });
 
+  it("deleteEvaluatorVersion calls the version address", async () => {
+    (global.fetch as jest.Mock).mockResolvedValue(mockResponse({}));
+
+    await deleteEvaluatorVersion("ev-3", "ver-2", "token");
+
+    expect(global.fetch).toHaveBeenCalledWith(
+      "http://test-backend/evaluators/ev-3/versions/ver-2",
+      expect.objectContaining({ method: "DELETE" }),
+    );
+  });
+
+  it("deleteEvaluatorVersion passes the backend's reason on", async () => {
+    (global.fetch as jest.Mock).mockResolvedValue(
+      mockResponse({
+        ok: false,
+        status: 400,
+        headers: { "content-type": "application/json" },
+        jsonBody: {
+          detail:
+            "Cannot delete the live version. Set another version live first.",
+        },
+      }),
+    );
+
+    await expect(
+      deleteEvaluatorVersion("ev-3", "ver-1", "token"),
+    ).rejects.toThrow("Cannot delete the live version.");
+  });
+
   it("fetchAgentEvaluators signs out and returns [] on 401", async () => {
     (global.fetch as jest.Mock).mockResolvedValue(
       mockResponse({ ok: false, status: 401 }),
@@ -288,9 +329,7 @@ describe("fetch helpers", () => {
     );
 
     const items = await fetchAgentEvaluators("agent-1", "token");
-    expect(items).toEqual([
-      { uuid: "ev-2", name: "Policy", is_default: true },
-    ]);
+    expect(items).toEqual([{ uuid: "ev-2", name: "Policy", is_default: true }]);
   });
 
   it("addEvaluatorsToAgent POSTs the evaluator_ids array", async () => {
@@ -345,5 +384,17 @@ describe("fetch helpers", () => {
     ).resolves.toBeUndefined();
     await expect(deleteEvaluator("ev-3", "token")).resolves.toBeUndefined();
     expect(signOut).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("supportsEvaluatorVariables", () => {
+  it("allows variables on both LLM-judged types and no others", () => {
+    expect(supportsEvaluatorVariables("llm")).toBe(true);
+    expect(supportsEvaluatorVariables("llm-general")).toBe(true);
+    expect(supportsEvaluatorVariables("stt")).toBe(false);
+    expect(supportsEvaluatorVariables("tts")).toBe(false);
+    expect(supportsEvaluatorVariables("conversation")).toBe(false);
+    expect(supportsEvaluatorVariables(undefined)).toBe(false);
+    expect(supportsEvaluatorVariables(null)).toBe(false);
   });
 });

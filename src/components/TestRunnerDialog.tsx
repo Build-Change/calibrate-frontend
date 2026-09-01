@@ -1,5 +1,12 @@
 "use client";
 import { reportError } from "@/lib/reportError";
+import {
+  isNotRun,
+  isRunStopped,
+  isUnanswered,
+  runStateOf,
+  stoppedRunSentence,
+} from "@/lib/testTypes";
 
 import React, { useState, useEffect, useMemo, useRef } from "react";
 import { toast } from "sonner";
@@ -16,7 +23,12 @@ import {
 import { POLLING_INTERVAL_MS } from "@/constants/polling";
 import { useHideFloatingButton } from "@/components/AppLayout";
 import { ShareButton } from "@/components/ShareButton";
-import { RerunIconButton } from "@/components/ui";
+import {
+  RerunIconButton,
+  ResultTabs,
+  RunStateMark,
+  StopRunButton,
+} from "@/components/ui";
 import { ExportResultsButton } from "@/components/ExportResultsButton";
 import {
   AddRunToLabellingTaskDialog,
@@ -32,17 +44,19 @@ import {
 import { buildTestRunCsv } from "@/lib/exportTestResults";
 import {
   buildEvaluatorSummaryFromResults,
+  toolCallEvaluatorUuidFromRows,
   toolCallPassFail,
 } from "@/lib/testRunSummary";
 import {
+  abortRunOrNotify,
   startTestRunOrNotify,
   fetchTestRun,
   isTerminalRunStatus,
   UnauthorizedError,
   type TestCaseResult,
-  type ChatMessage,
   type TestRunStatusResponse,
 } from "@/lib/testRunApi";
+import { EditableRunName } from "@/components/EditableRunName";
 import {
   fetchDefaultLLMNextReplyEvaluator,
   type DefaultEvaluatorSummary,
@@ -59,16 +73,17 @@ type Row = {
   /** Present only when the backend sent one. Required to rerun this test. */
   testUuid?: string;
   name: string;
-  status: "passed" | "failed" | "running";
-  chatHistory?: ChatMessage[];
+  status: "passed" | "failed" | "running" | "not_run";
+  /** The test produced no answer, so `status` is not a verdict on the agent. */
+  unanswered: boolean;
   output?: TestCaseOutput;
   testCase?: TestCaseData;
   /** Effective custom inputs the agent received (defaults + overrides). */
   inputs?: Record<string, unknown>;
+  /** The judge's reasoning, or — when `unanswered` — why the test could not
+   * be run. */
   reasoning?: string;
-  evaluation?: TestCaseResult["evaluation"];
   judgeResults?: JudgeResult[] | null;
-  error?: string;
 };
 
 type TestRunnerDialogProps = {
@@ -80,6 +95,9 @@ type TestRunnerDialogProps = {
   /** Called after the user starts a fresh run from this dialog. The parent
    * re-points `taskId` at the new run, which this dialog then loads. */
   onNewRun?: (taskId: string, testUuids: string[]) => void;
+  /** Called after the run is renamed, with the name as it now reads, so the
+   * list behind this window shows it too. */
+  onRenamed?: (name: string) => void;
 };
 
 export function TestRunnerDialog({
@@ -89,6 +107,7 @@ export function TestRunnerDialog({
   agentName,
   taskId,
   onNewRun,
+  onRenamed,
 }: TestRunnerDialogProps) {
   // Hide the floating "Talk to Us" button when this dialog is open
   useHideFloatingButton(isOpen);
@@ -166,7 +185,11 @@ export function TestRunnerDialog({
 
     const tick = async () => {
       try {
-        const result = await fetchTestRun(backendUrl, backendAccessToken, taskId);
+        const result = await fetchTestRun(
+          backendUrl,
+          backendAccessToken,
+          taskId,
+        );
         if (cancelled) return;
         setRun(result);
         if (isTerminalRunStatus(result.status)) {
@@ -175,7 +198,7 @@ export function TestRunnerDialog({
           // benchmark dialog). Polling has stopped by now, so this fires once
           // on completion and will not fight a later manual tab switch. Skip on
           // failure since there is no useful summary to show.
-          if (result.status !== "failed" && !result.error) {
+          if (result.status !== "failed") {
             setActiveTab("summary");
           }
         }
@@ -202,44 +225,41 @@ export function TestRunnerDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, taskId, backendAccessToken]);
 
-  const runStatus: "queued" | "in_progress" | "done" | "failed" = useMemo(() => {
-    if (!run) return "queued";
-    if (run.status === "completed" || run.status === "done") return "done";
-    if (run.status === "failed") return "failed";
-    if (run.status === "in_progress") return "in_progress";
-    return "queued";
-  }, [run]);
+  const runStatus: "queued" | "in_progress" | "done" | "failed" =
+    useMemo(() => {
+      if (!run) return "queued";
+      if (run.status === "completed" || run.status === "done") return "done";
+      if (run.status === "failed") return "failed";
+      if (run.status === "in_progress") return "in_progress";
+      return "queued";
+    }, [run]);
 
   const rows: Row[] = useMemo(() => {
     const results = run?.results ?? [];
-    const runFailed = run?.status === "failed";
+    const runStopped = run ? isRunStopped(run) : false;
     return results.map((r: TestCaseResult, i): Row => {
-      let status: Row["status"];
-      if (r.passed === null || r.passed === undefined) {
-        status = "running";
-      } else {
-        status = r.passed === true || r.status === "passed" ? "passed" : "failed";
-      }
-      // A run-level failure ends any case the backend left mid-flight.
-      const error =
-        r.error ?? (runFailed && status === "running" ? run?.error : undefined);
-      if (error && status === "running") status = "failed";
+      // A missing verdict means the test has not finished — unless the run was
+      // stopped, in which case it never started and nothing more is coming. A
+      // test that produced no answer says so itself and comes back with
+      // `passed: false`.
+      const status: Row["status"] = isNotRun(r, runStopped)
+        ? "not_run"
+        : r.passed === null || r.passed === undefined
+          ? "running"
+          : r.passed === true
+            ? "passed"
+            : "failed";
       return {
-        id: r.test_uuid ?? `idx-${i}`,
-        testUuid: r.test_uuid,
+        id: r.test_case_id ?? `idx-${i}`,
+        testUuid: r.test_case_id,
         name: r.name || r.test_case?.name || r.test_name || `Test ${i + 1}`,
         status,
-        chatHistory: r.chat_history,
+        unanswered: isUnanswered(r),
         output: r.output ?? undefined,
         testCase: r.test_case ?? undefined,
         inputs: r.inputs ?? undefined,
         reasoning: r.reasoning,
         judgeResults: r.judge_results ?? null,
-        evaluation:
-          status !== "running"
-            ? (r.evaluation ?? { passed: status === "passed" })
-            : undefined,
-        error,
       };
     });
   }, [run]);
@@ -256,7 +276,6 @@ export function TestRunnerDialog({
     () => (Array.isArray(run?.test_uuids) ? run.test_uuids : []),
     [run],
   );
-  const runName = run?.name ?? null;
 
   // Auto-open the first completed test when nothing is selected. Covers both
   // - live runs: as soon as one test transitions to passed/failed (and the
@@ -277,25 +296,47 @@ export function TestRunnerDialog({
   }, [rows, selectedTestUuid]);
 
   const passedTests = rows.filter((r) => r.status === "passed");
-  // Errored tests carry an `error` and are surfaced as their own category in
-  // the list; keep them out of the "failed" count so the header matches.
-  const failedTests = rows.filter((r) => r.status === "failed" && !r.error);
+  // Tests that produced no answer are their own category in the list; keep
+  // them out of the "failed" count so the header matches.
+  const failedTests = rows.filter((r) => r.status === "failed" && !r.unanswered);
+  // How many produced no answer, and whether the run gave up before starting
+  // every test. Both come off the run itself rather than being counted here.
+  const unansweredCount = run?.unanswered_tests ?? 0;
+  const stoppedEarly = run?.stopped_early === true;
+  // Someone stopped this run before it finished. The tests already answered
+  // are kept; the rest were never started.
+  const wasStopped = run ? isRunStopped(run) : false;
   // Tool-call pass/fail split for the Summary tab's dedicated card. Keyed off
   // the test case's evaluation type.
   const toolCall = toolCallPassFail(
     rows.map((r) => ({
       toolCall: r.testCase?.evaluation?.type === "tool_call",
       passed: r.status === "passed",
-      failed: r.status === "failed" && !r.error,
+      failed: r.status === "failed" && !r.unanswered,
     })),
   );
   const hasLabellingEligibleTests = rows.some((r) =>
     isLabellingEligibleRaw({ test_case: r.testCase ?? null }),
   );
+  // The row checkboxes exist only to feed the "Submit for labelling" button,
+  // so they appear exactly when it does — never on a run with nothing that
+  // can be labelled.
+  // The run is finished either way; a failed one still has rows to read.
+  const isFinished = runStatus === "done" || runStatus === "failed";
+  const showLabelling =
+    isFinished && rows.length > 0 && hasLabellingEligibleTests;
 
   // Per-evaluator metrics for the Summary tab. Single test runs don't ship a
   // backend `evaluator_summary` block (only benchmarks do), so aggregate it
   // from each case's judge_results against the run's evaluator metadata.
+  // The evaluator that judged the tool-call tests, when the run has one.
+  // Found from the rows rather than the run's evaluator list, which carries
+  // no kind, and never by name, which a workspace can change.
+  const toolCallEvaluatorUuid = useMemo(
+    () => toolCallEvaluatorUuidFromRows(rows),
+    [rows],
+  );
+
   const evaluatorSummary = useMemo(
     () =>
       buildEvaluatorSummaryFromResults(
@@ -304,6 +345,28 @@ export function TestRunnerDialog({
       ),
     [rows, evaluatorsByUuid],
   );
+
+  // Stop a run that is still going, then read it back, since the stop itself
+  // only answers with the run's id and status. The check that follows sees a
+  // finished run and stops checking on its own.
+  const stopRun = async () => {
+    const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL;
+    if (!backendUrl) {
+      toast.error("Cannot stop the run: the backend URL is not configured.");
+      return;
+    }
+    const stopped = await abortRunOrNotify(
+      backendUrl,
+      backendAccessToken,
+      taskId,
+    );
+    if (!stopped) return;
+    try {
+      setRun(await fetchTestRun(backendUrl, backendAccessToken, taskId));
+    } catch (error) {
+      reportError("Error reading a stopped test run:", error);
+    }
+  };
 
   // Start a fresh run of the same tests and hand it to the parent, which
   // re-points `taskId` so this dialog loads it.
@@ -328,11 +391,11 @@ export function TestRunnerDialog({
     }
   };
 
-  // Show the error card only when the failed run left NO usable result: every
-  // row errored, or the run died before any case started (zero rows, and
-  // `[].every` is true). A run-level `error` alone is not enough, since cases
+  // Show the error card only when the failed run left NO rows at all. When it
+  // has rows, every one of them carries its own reason, and the summary is
+  // where the reader learns the run stopped early — an error card would hide
   // that already produced results must stay visible.
-  const isOverallError = runStatus === "failed" && rows.every((r) => !!r.error);
+  const isOverallError = runStatus === "failed" && rows.length === 0;
 
   if (!isOpen) return null;
 
@@ -350,19 +413,36 @@ export function TestRunnerDialog({
                     className="relative flex h-2.5 w-2.5 shrink-0"
                     title="Run in progress"
                   >
-                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-yellow-400 opacity-75" />
-                    <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-yellow-400" />
+                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-yellow-500 opacity-75 dark:bg-yellow-400" />
+                    <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-yellow-500 dark:bg-yellow-400" />
                   </span>
                 )}
-                <h2 className="text-base md:text-lg font-semibold text-foreground truncate">
-                  {runName ?? "Test run"}
-                </h2>
-                {runStatus === "done" && onNewRun && runTestUuids.length > 0 && (
-                  <RerunIconButton
-                    onClick={() => startRun(runTestUuids)}
-                    loading={isStartingRun}
-                    className="shrink-0"
-                  />
+                {run &&
+                  !isLoading &&
+                  (() => {
+                    const state = runStateOf(run);
+                    return state ? <RunStateMark state={state} /> : null;
+                  })()}
+                <EditableRunName
+                  taskId={taskId}
+                  type="llm-unit-test"
+                  name={run?.name}
+                  onRenamed={(name) => {
+                    setRun((prev) => (prev ? { ...prev, name } : prev));
+                    onRenamed?.(name);
+                  }}
+                />
+                {isFinished &&
+                  onNewRun &&
+                  runTestUuids.length > 0 && (
+                    <RerunIconButton
+                      onClick={() => startRun(runTestUuids)}
+                      loading={isStartingRun}
+                      className="shrink-0"
+                    />
+                  )}
+                {!isFinished && !isLoading && (
+                  <StopRunButton onStop={stopRun} className="shrink-0" />
                 )}
               </div>
               <p className="text-xs text-muted-foreground truncate">
@@ -384,15 +464,15 @@ export function TestRunnerDialog({
           {/* Right: action buttons + close */}
           <div className="flex items-center gap-2 shrink-0">
             {/* Export results — only shown when run is done */}
-            {runStatus === "done" && rows.length > 0 && (
+            {isFinished && rows.length > 0 && (
               <div className="hidden md:block">
                 <ExportResultsButton
-                  filename={`${runName ?? "test-run"}-${agentName}`}
+                  filename={`test-run-${agentName}`}
                   getRows={() =>
                     buildTestRunCsv(
                       rows.map((r) => ({
                         name: r.name,
-                        status: r.status,
+                        status: r.unanswered ? "error" : r.status,
                         output: r.output,
                         testCase: r.testCase,
                         reasoning: r.reasoning,
@@ -404,45 +484,30 @@ export function TestRunnerDialog({
                 />
               </div>
             )}
-            {runStatus === "done" &&
-              rows.length > 0 &&
-              hasLabellingEligibleTests && (
-                <div className="hidden md:block">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (activeTab === "summary") {
-                        setActiveTab("outputs");
-                      }
-                      if (labellingSelectedIds.size === 0) {
-                        toast.error(
-                          "Select one or more tests to submit for labelling",
-                        );
-                        return;
-                      }
-                      const hasEligibleSelected = rows.some(
-                        (r) =>
-                          labellingSelectedIds.has(r.id) &&
-                          isLabellingEligibleRaw({
-                            test_case: r.testCase ?? null,
-                          }),
+            {showLabelling && (
+              <div className="hidden md:block">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (activeTab === "summary") {
+                      setActiveTab("outputs");
+                    }
+                    if (labellingSelectedIds.size === 0) {
+                      toast.error(
+                        "Select one or more tests to submit for labelling",
                       );
-                      if (!hasEligibleSelected) {
-                        toast.error(
-                          "Tool-call tests can't be submitted for labelling",
-                        );
-                        return;
-                      }
-                      setAddToTaskOpen(true);
-                    }}
-                    className="flex items-center gap-2 h-8 px-2 md:px-3 rounded-lg text-xs md:text-sm font-medium border cursor-pointer transition-colors bg-rose-500/14 border-rose-500/45 text-rose-950 dark:text-rose-100 hover:bg-rose-500/26 dark:hover:bg-rose-500/20"
-                  >
-                    Submit for labelling
-                  </button>
-                </div>
-              )}
+                      return;
+                    }
+                    setAddToTaskOpen(true);
+                  }}
+                  className="flex items-center gap-2 h-8 px-2 md:px-3 rounded-lg text-xs md:text-sm font-medium border cursor-pointer transition-colors bg-rose-500/14 border-rose-500/45 text-rose-950 dark:text-rose-100 hover:bg-rose-500/26 dark:hover:bg-rose-500/20"
+                >
+                  Submit for labelling
+                </button>
+              </div>
+            )}
             {/* Share button — only shown when run is done */}
-            {runStatus === "done" && backendAccessToken && (
+            {isFinished && backendAccessToken && (
               <div className="hidden md:block">
                 <ShareButton
                   entityType="test-run"
@@ -499,58 +564,42 @@ export function TestRunnerDialog({
           /* Content */
           <div className="flex-1 flex flex-col overflow-hidden">
             {/* Tab nav - only once the run is done (mirrors the benchmark dialog) */}
-            {runStatus === "done" && (
+            {isFinished && (
               <div className="border-b border-border px-4 md:px-6 pt-2 overflow-x-auto hide-scrollbar shrink-0">
                 <div className="flex gap-3 md:gap-4 lg:gap-6">
-                  <button
-                    data-tour="run-tab-summary"
-                    onClick={() => setActiveTab("summary")}
-                    className={`pb-3 px-1 text-sm md:text-base font-medium border-b-2 transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
-                      activeTab === "summary"
-                        ? "border-foreground text-foreground"
-                        : "border-transparent text-muted-foreground hover:text-foreground"
-                    }`}
-                  >
-                    Summary
-                  </button>
-                  <button
-                    data-tour="run-tab-outputs"
-                    onClick={() => setActiveTab("outputs")}
-                    className={`pb-3 px-1 text-sm md:text-base font-medium border-b-2 transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
-                      activeTab === "outputs"
-                        ? "border-foreground text-foreground"
-                        : "border-transparent text-muted-foreground hover:text-foreground"
-                    }`}
-                  >
-                    Outputs
-                  </button>
-                  <button
-                    onClick={() => setActiveTab("about")}
-                    className={`pb-3 px-1 text-sm md:text-base font-medium border-b-2 transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
-                      activeTab === "about"
-                        ? "border-foreground text-foreground"
-                        : "border-transparent text-muted-foreground hover:text-foreground"
-                    }`}
-                  >
-                    About
-                  </button>
+                  <ResultTabs
+                    tabs={["summary", "outputs", "about"]}
+                    activeTab={activeTab}
+                    onChange={setActiveTab}
+                    size="window"
+                    tourPrefix="run-tab"
+                  />
                 </div>
               </div>
             )}
 
-            {runStatus === "done" && activeTab === "summary" ? (
-              <div className="flex-1 overflow-hidden" data-tour="test-run-summary">
+            {isFinished && activeTab === "summary" ? (
+              <div
+                className="flex-1 overflow-hidden"
+                data-tour="test-run-summary"
+              >
                 <TestRunSummary
                   passed={passedTests.length}
                   total={passedTests.length + failedTests.length}
+                  unanswered={unansweredCount}
+                  stoppedEarly={stoppedEarly}
+                  stopped={wasStopped}
+                  runTotalTests={run?.total_tests ?? rows.length}
+                  onReviewUnanswered={() => setActiveTab("outputs")}
                   latency={run?.latency_ms ?? null}
                   cost={run?.cost ?? null}
                   tokens={run?.total_tokens ?? null}
                   toolCall={toolCall}
+                  toolCallEvaluatorUuid={toolCallEvaluatorUuid}
                   evaluatorSummary={evaluatorSummary}
                 />
               </div>
-            ) : runStatus === "done" && activeTab === "about" ? (
+            ) : isFinished && activeTab === "about" ? (
               <div className="flex-1 overflow-y-auto p-4 md:p-6">
                 <LLMEvaluationAbout
                   showToolCalls={toolCall.total > 0}
@@ -567,28 +616,32 @@ export function TestRunnerDialog({
                     id: r.id,
                     name: r.name,
                     status: r.status,
+                    unanswered: r.unanswered,
                     output: r.output,
                     testCase: r.testCase,
                     inputs: r.inputs,
                     reasoning: r.reasoning,
-                    evaluation: r.evaluation,
                     judgeResults: r.judgeResults,
-                    error: r.error,
                   }))}
                   selectedId={selectedTestUuid}
                   onSelect={setSelectedTestUuid}
                   onClearSelection={() => setSelectedTestUuid(null)}
                   onNavChange={setNav}
                   evaluatorsByUuid={evaluatorsByUuid}
+                  emptyMessage={
+                    wasStopped
+                      ? stoppedRunSentence(0, run?.total_tests ?? null)
+                      : "No tests to show"
+                  }
                   legacyDefaultEvaluator={defaultNextReplyEvaluator}
                   labellingSelection={
-                    runStatus === "done" ? labellingSelectedIds : undefined
+                    showLabelling ? labellingSelectedIds : undefined
                   }
                   onToggleLabellingSelection={
-                    runStatus === "done" ? toggleLabellingSelection : undefined
+                    showLabelling ? toggleLabellingSelection : undefined
                   }
                   onLabellingBulkToggle={
-                    runStatus === "done" ? toggleLabellingBulk : undefined
+                    showLabelling ? toggleLabellingBulk : undefined
                   }
                 />
               </div>
@@ -602,7 +655,6 @@ export function TestRunnerDialog({
         source={{
           type: "test_run",
           runUuid: taskId,
-          runName: runName ?? undefined,
           results: rows
             .filter((r) => labellingSelectedIds.has(r.id))
             .map((r) => ({
@@ -621,10 +673,7 @@ export function TestRunnerDialog({
               reasoning: r.reasoning,
               output: r.output ?? null,
               test_case: r.testCase ?? null,
-              chat_history: r.chatHistory,
-              evaluation: r.evaluation,
               judge_results: r.judgeResults,
-              error: r.error,
             })),
           evaluators: runEvaluators,
         }}

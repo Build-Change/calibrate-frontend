@@ -6,7 +6,6 @@ import {
   ReasoningExpandedContent,
   ReasoningToggleButton,
 } from "@/components/EvaluatorVerdictCard";
-import Link from "next/link";
 import {
   CheckIcon,
   XIcon,
@@ -14,40 +13,17 @@ import {
   ToolIcon,
   DocumentIcon,
   CloseIcon,
-  ChevronDownIcon,
   WarningTriangleIcon,
 } from "@/components/icons";
 import type { DefaultEvaluatorSummary } from "@/lib/defaultEvaluators";
-import { getBinaryLabel, toRatingScale } from "@/lib/binaryLabels";
+import { ClampedBlock } from "@/components/ui/ClampedBlock";
+import {
+  binaryScaleFor,
+  getBinaryDescription,
+  getBinaryLabel,
+  toRatingScale,
+} from "@/lib/binaryLabels";
 import { copyToClipboard } from "@/lib/clipboard";
-
-// Renders the evaluator name. Authenticated result pages can link to the
-// evaluator detail page; public share pages must render plain text because
-// `/evaluators/{uuid}` is an authenticated route.
-function EvaluatorNameLink({
-  uuid,
-  name,
-  className,
-  enableLink,
-}: {
-  uuid?: string | null;
-  name: string;
-  className: string;
-  enableLink: boolean;
-}) {
-  if (uuid && enableLink) {
-    return (
-      <Link
-        href={`/evaluators/${uuid}`}
-        className={`${className} hover:underline cursor-pointer`}
-        onClick={(e) => e.stopPropagation()}
-      >
-        {name}
-      </Link>
-    );
-  }
-  return <span className={className}>{name}</span>;
-}
 
 // Re-export icons for backwards compatibility
 export { CheckIcon, XIcon, SpinnerIcon, ToolIcon, CloseIcon, DocumentIcon };
@@ -70,7 +46,11 @@ export type TestCaseOutput = {
 };
 
 export type TestCaseHistory = {
-  role: "assistant" | "user" | "tool";
+  // A conversation can carry a "system" turn: the instructions the agent was
+  // given before anyone spoke. It is deliberately never drawn. Annotators
+  // should judge the exchange, not what the agent was told to do, and the
+  // instructions are long enough to push the exchange off screen.
+  role: "assistant" | "user" | "tool" | "system";
   content?: string;
   tool_calls?: Array<{
     id: string;
@@ -149,6 +129,13 @@ export type TestCaseEvaluatorRef = {
 export type TestCaseData = {
   name?: string;
   history?: TestCaseHistory[];
+  /** The single input a test written for a single agent response agent
+   * carries instead of a conversation. Present on both its Agent Response
+   * (`evaluation.type: "general"`) and its Tool Call tests — for the latter
+   * the backend also widens it into a one-turn `history` for the run, so
+   * this field is the only thing that says the test was written as one
+   * input. Absent on tests written as a conversation. */
+  input?: string | null;
   evaluation?: TestCaseEvaluation;
   /** Evaluators attached to this test (with their per-test variable
    * values). Optional — only present when the run-result API echoes the
@@ -586,7 +573,11 @@ export function ToolCallCard({
               <path
                 strokeLinecap="round"
                 strokeLinejoin="round"
-                d={open ? "M4.5 15.75l7.5-7.5 7.5 7.5" : "M19.5 8.25l-7.5 7.5-7.5-7.5"}
+                d={
+                  open
+                    ? "M4.5 15.75l7.5-7.5 7.5 7.5"
+                    : "M19.5 8.25l-7.5 7.5-7.5-7.5"
+                }
               />
             </svg>
           </button>
@@ -710,6 +701,14 @@ function JudgeResultCard({
 }) {
   const isRating = result.score !== null && result.score !== undefined;
   const scale = evaluator?.output_config?.scale ?? null;
+  // The card falls back to binary whenever the row has no score, so a
+  // rating evaluator's scale must not be read as true/false here.
+  const binaryScale = binaryScaleFor(evaluator?.output_type, scale);
+  // The recorded value_name wins over the local scale for the label,
+  // because the local scale can belong to a newer evaluator version. The
+  // rubric still comes from the local scale: same resolution as
+  // ItemDetailDialog, which overrides the matching scale entry's name
+  // with the recorded one and keeps the rest of the entry.
   const valueName = result.value_name?.trim() || null;
   return (
     <EvaluatorVerdictCard
@@ -738,13 +737,15 @@ function JudgeResultCard({
       trueLabel={
         result.match === true && valueName
           ? valueName
-          : getBinaryLabel(scale, true)
+          : getBinaryLabel(binaryScale, true)
       }
       falseLabel={
         result.match === false && valueName
           ? valueName
-          : getBinaryLabel(scale, false)
+          : getBinaryLabel(binaryScale, false)
       }
+      trueDescription={getBinaryDescription(binaryScale, true)}
+      falseDescription={getBinaryDescription(binaryScale, false)}
       ratingScale={toRatingScale(scale)}
       ratingLabel={valueName}
     />
@@ -776,7 +777,7 @@ export function JudgeResultsList({
       <div className="space-y-2">
         {results.map((r, i) => {
           const ev = r.evaluator_uuid
-            ? evaluatorsByUuid?.[r.evaluator_uuid] ?? null
+            ? (evaluatorsByUuid?.[r.evaluator_uuid] ?? null)
             : null;
           return (
             <JudgeResultCard
@@ -882,6 +883,7 @@ function CopyJsonButton({ value }: { value: string }) {
 
 export function TestDetailView({
   history,
+  input,
   output,
   passed,
   reasoning,
@@ -891,8 +893,12 @@ export function TestDetailView({
   legacyDefaultEvaluator,
   enableEvaluatorLinks = true,
   highlightEvalTarget = false,
+  showVerdict = true,
 }: {
   history: TestCaseHistory[];
+  /** `test_case.input` — set only for a test written as one input rather
+   * than a conversation. Switches this view to the Input/Output boxes. */
+  input?: string | null;
   output?: TestCaseOutput;
   passed: boolean;
   reasoning?: string;
@@ -914,6 +920,10 @@ export function TestDetailView({
    * target" pill. Used by the LLM labelling pane to indicate which
    * message annotators are scoring. */
   highlightEvalTarget?: boolean;
+  /** When false, the agent's final output is still the emphasised last
+   * turn (left border) but pass/fail chrome is omitted. Used by traces,
+   * which are not scored. */
+  showVerdict?: boolean;
 }) {
   // Precompute tool_call_id → response content map so the inline tool-call
   // card lookup is O(1) instead of scanning the entire history once per
@@ -958,10 +968,24 @@ export function TestDetailView({
         });
   const hasJudgeResults =
     Array.isArray(effectiveJudgeResults) && effectiveJudgeResults.length > 0;
-  const [legacyReasoningOpen, setLegacyReasoningOpen] = useState(false);
-  const showLegacyReasoningToggle =
-    !hasJudgeResults && !!reasoning?.trim();
   const [historyView, setHistoryView] = useState<"ui" | "json">("ui");
+  const outputAccent = showVerdict
+    ? passed
+      ? "border-l-4 border-l-green-500 pl-2 md:pl-3"
+      : "border-l-4 border-l-red-500 pl-2 md:pl-3"
+    : "border-l-4 border-l-foreground pl-2 md:pl-3";
+  // A Single Agent Response test has no conversation — its "history" is
+  // just one user turn standing in for the input. Rendered through the
+  // chat-bubble view below it reads as a two-message conversation, so it
+  // gets the same plain Input/Output box layout used for these agents
+  // everywhere else (the labelling item pane, a trace's detail view).
+  // Both of its test types qualify: an Agent Response test says so with
+  // `evaluation.type`, a Tool Call test only by carrying `input`.
+  const isGeneralType =
+    evaluation?.type === "general" || typeof input === "string";
+  const generalInput = isGeneralType
+    ? (input ?? history.find((h) => h.role === "user")?.content ?? "")
+    : "";
   const historyJson = useMemo(() => {
     // Mirror what the UI shows: the prior turns (`history`) followed by the
     // agent's evaluated response (`output`) appended as the final turn(s),
@@ -977,8 +1001,52 @@ export function TestDetailView({
   }, [history, output]);
   return (
     <div className="p-4 md:p-6 space-y-4 md:space-y-6">
+      {/* Single Agent Response tests: one Input/Output box pair, no chat
+          bubbles — this agent never had a conversation to show. */}
+      {isGeneralType && (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="border border-border rounded-xl p-4 space-y-2">
+            <h3 className="text-sm font-semibold text-foreground">Input</h3>
+            <p className="text-sm text-foreground whitespace-pre-wrap break-words">
+              {generalInput || "—"}
+            </p>
+          </div>
+          <div className="border border-border rounded-xl p-4 space-y-2">
+            <h3 className="text-sm font-semibold text-foreground">Output</h3>
+            {output?.response && (
+              <p className="text-sm text-foreground whitespace-pre-wrap break-words">
+                {output.response}
+              </p>
+            )}
+            {output?.tool_calls && output.tool_calls.length > 0 && (
+              <div className={`space-y-3 ${output.response ? "mt-3" : ""}`}>
+                {output.tool_calls.map((toolCall, index) => {
+                  const {
+                    toolName,
+                    args,
+                    output: toolOutput,
+                  } = normalizeToolCall(toolCall);
+                  return (
+                    <ToolCallCard
+                      key={index}
+                      toolName={toolName}
+                      args={args}
+                      output={toolOutput}
+                    />
+                  );
+                })}
+              </div>
+            )}
+            {!output?.response &&
+              !(output?.tool_calls && output.tool_calls.length > 0) && (
+                <p className="text-sm text-muted-foreground">—</p>
+              )}
+          </div>
+        </div>
+      )}
+
       {/* Chat History from test_case.history */}
-      {history.length > 0 && (
+      {!isGeneralType && history.length > 0 && (
         <div className="space-y-4">
           <div className="sticky top-0 z-20 -mx-8 md:-mx-12 -mt-4 md:-mt-6 px-8 md:px-12 py-2 flex items-center justify-end bg-background">
             <ConversationViewToggle
@@ -996,158 +1064,137 @@ export function TestDetailView({
               </pre>
             </div>
           ) : (
-          <div className="space-y-4">
-            {history.map((message, index) => {
-              const isEvalTarget = index === evalTargetIndex;
-              const timestamp = formatTurnTimestamp(message.created_at);
-              // Tool-response entries are surfaced inline on their parent
-              // tool_call card via the `output` prop — skip them here so
-              // they don't render as empty rows.
-              if (message.role === "tool") return null;
-              return (
-              <div
-                key={index}
-                className={`space-y-1 ${
-                  message.role === "user" ? "flex flex-col items-end" : ""
-                } ${
-                  isEvalTarget
-                    ? "border-l-2 border-blue-500 pl-4 -ml-4"
-                    : ""
-                }`}
-              >
-                {/* User Message */}
-                {message.role === "user" && (
-                  <div className="max-w-[88%] md:max-w-3/4 w-fit flex flex-col">
-                    <div className="px-3 md:px-4 py-2.5 md:py-3 rounded-xl bg-muted border border-border">
-                      <p className="text-sm text-foreground whitespace-pre-wrap">
-                        {message.content}
-                      </p>
-                    </div>
-                    {timestamp && (
-                      <span className="self-start text-[11px] text-muted-foreground tabular-nums mt-1">
-                        {timestamp}
-                      </span>
-                    )}
-                  </div>
-                )}
-
-                {/* Agent Message (text response) */}
-                {message.role === "assistant" && !message.tool_calls && (
-                  <>
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="text-sm font-medium text-foreground">
-                        Agent
-                      </span>
-                      {isEvalTarget && (
-                        <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-medium uppercase tracking-wide bg-blue-500/10 text-blue-600 dark:text-blue-400">
-                          Evaluation target
-                        </span>
-                      )}
-                    </div>
-                    <div className="max-w-[88%] md:max-w-3/4 w-fit flex flex-col">
-                      <div className="px-3 md:px-4 py-2.5 md:py-3 rounded-xl bg-background border border-border">
-                        <p className="text-sm text-foreground whitespace-pre-wrap">
-                          {message.content}
-                        </p>
-                      </div>
-                      {timestamp && (
-                        <span className="self-end text-[11px] text-muted-foreground tabular-nums mt-1">
-                          {timestamp}
-                        </span>
-                      )}
-                    </div>
-                  </>
-                )}
-
-                {/* Agent Tool Call from history. The tool's response (if
-                   present as a later `role: "tool"` entry with a matching
-                   `tool_call_id`) is attached as the card's `output` so the
-                   reviewer can see what the tool returned alongside the
-                   call. */}
-                {message.role === "assistant" &&
-                  message.tool_calls &&
-                  message.tool_calls.length > 0 && (
-                    <>
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="text-sm font-medium text-foreground">
-                          Agent Tool Call
-                        </span>
-                        {isEvalTarget && (
-                          <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-medium uppercase tracking-wide bg-blue-500/10 text-blue-600 dark:text-blue-400">
-                            Evaluation target
-                          </span>
-                        )}
-                      </div>
-                      <div className="w-[88%] md:w-3/4 flex flex-col">
-                        {message.tool_calls.map((toolCall, tcIndex) => {
-                          const { toolName, args } =
-                            normalizeToolCall(toolCall);
-                          const toolResponse = toolResponseByCallId.get(
-                            toolCall.id,
-                          );
-                          return (
-                            <ToolCallCard
-                              key={tcIndex}
-                              toolName={toolName}
-                              args={args}
-                              output={toolResponse}
-                            />
-                          );
-                        })}
+            <div className="space-y-4">
+              {history.map((message, index) => {
+                const isEvalTarget = index === evalTargetIndex;
+                const timestamp = formatTurnTimestamp(message.created_at);
+                // Tool-response entries are surfaced inline on their parent
+                // tool_call card via the `output` prop — skip them here so
+                // they don't render as empty rows.
+                if (message.role === "tool") return null;
+                return (
+                  <div
+                    key={index}
+                    className={`space-y-1 ${
+                      message.role === "user" ? "flex flex-col items-end" : ""
+                    } ${
+                      isEvalTarget
+                        ? "border-l-2 border-blue-500 pl-4 -ml-4"
+                        : ""
+                    }`}
+                  >
+                    {/* User Message */}
+                    {message.role === "user" && (
+                      <div className="max-w-[88%] md:max-w-3/4 w-fit flex flex-col">
+                        <div className="px-3 md:px-4 py-2.5 md:py-3 rounded-xl bg-muted border border-border">
+                          <p className="text-sm text-foreground whitespace-pre-wrap">
+                            {message.content}
+                          </p>
+                        </div>
                         {timestamp && (
-                          <span className="self-end text-[11px] text-muted-foreground tabular-nums mt-1">
+                          <span className="self-start text-[11px] text-muted-foreground tabular-nums mt-1">
                             {timestamp}
                           </span>
                         )}
                       </div>
-                    </>
-                  )}
-              </div>
-              );
-            })}
-          </div>
+                    )}
+
+                    {/* Agent Message (text response) */}
+                    {message.role === "assistant" && !message.tool_calls && (
+                      <>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-sm font-medium text-foreground">
+                            Agent
+                          </span>
+                          {isEvalTarget && (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-medium uppercase tracking-wide bg-blue-500/10 text-blue-600 dark:text-blue-400">
+                              Evaluation target
+                            </span>
+                          )}
+                        </div>
+                        <div className="max-w-[88%] md:max-w-3/4 w-fit flex flex-col">
+                          <div className="px-3 md:px-4 py-2.5 md:py-3 rounded-xl bg-background border border-border">
+                            <p className="text-sm text-foreground whitespace-pre-wrap">
+                              {message.content}
+                            </p>
+                          </div>
+                          {timestamp && (
+                            <span className="self-end text-[11px] text-muted-foreground tabular-nums mt-1">
+                              {timestamp}
+                            </span>
+                          )}
+                        </div>
+                      </>
+                    )}
+
+                    {/* Agent Tool Call from history. The tool's response (if
+                   present as a later `role: "tool"` entry with a matching
+                   `tool_call_id`) is attached as the card's `output` so the
+                   reviewer can see what the tool returned alongside the
+                   call. */}
+                    {message.role === "assistant" &&
+                      message.tool_calls &&
+                      message.tool_calls.length > 0 && (
+                        <>
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-sm font-medium text-foreground">
+                              Agent Tool Call
+                            </span>
+                            {isEvalTarget && (
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-medium uppercase tracking-wide bg-blue-500/10 text-blue-600 dark:text-blue-400">
+                                Evaluation target
+                              </span>
+                            )}
+                          </div>
+                          <div className="w-[88%] md:w-3/4 flex flex-col">
+                            {message.tool_calls.map((toolCall, tcIndex) => {
+                              const { toolName, args } =
+                                normalizeToolCall(toolCall);
+                              const toolResponse = toolResponseByCallId.get(
+                                toolCall.id,
+                              );
+                              return (
+                                <ToolCallCard
+                                  key={tcIndex}
+                                  toolName={toolName}
+                                  args={args}
+                                  output={toolResponse}
+                                />
+                              );
+                            })}
+                            {timestamp && (
+                              <span className="self-end text-[11px] text-muted-foreground tabular-nums mt-1">
+                                {timestamp}
+                              </span>
+                            )}
+                          </div>
+                        </>
+                      )}
+                  </div>
+                );
+              })}
+            </div>
           )}
         </div>
       )}
 
       {/* Output Section - Agent's Response/Tool Call. Hidden in JSON mode
           since the JSON view already includes the evaluated agent response
-          as the final turn. */}
-      {output && historyView !== "json" && (
+          as the final turn. Hidden for a general test too — its output
+          already rendered in the Input/Output box pair above. */}
+      {!isGeneralType && output && historyView !== "json" && (
         <div className="space-y-4">
           {/* Text Response */}
           {output.response && (
-            <div
-              className={`${
-                passed
-                  ? "border-l-4 border-l-green-500 pl-2 md:pl-3"
-                  : "border-l-4 border-l-red-500 pl-2 md:pl-3"
-              }`}
-            >
+            <div className={outputAccent}>
               <div className="flex items-center justify-between gap-2 mb-1">
                 <div className="flex items-center gap-2">
                   <span className="text-sm font-medium text-foreground">
                     Agent
                   </span>
-                  <SmallStatusBadge passed={passed} />
+                  {showVerdict && <SmallStatusBadge passed={passed} />}
                 </div>
-                {showLegacyReasoningToggle && (
-                  <ReasoningToggleButton
-                    open={legacyReasoningOpen}
-                    onToggle={() => setLegacyReasoningOpen((o) => !o)}
-                  />
-                )}
               </div>
-              {showLegacyReasoningToggle && legacyReasoningOpen && (
-                <div className="mb-2">
-                  <ReasoningExpandedContent
-                    text={reasoning!}
-                    showReasoningLabel={false}
-                    mutedBody
-                    italic
-                  />
-                </div>
-              )}
               <div className="max-w-[88%] md:max-w-3/4 w-fit">
                 <div className="px-3 md:px-4 py-2.5 md:py-3 rounded-xl bg-background border border-border">
                   <p className="text-sm text-foreground whitespace-pre-wrap">
@@ -1160,18 +1207,12 @@ export function TestDetailView({
 
           {/* Tool Calls Output */}
           {output.tool_calls && output.tool_calls.length > 0 && (
-            <div
-              className={`${
-                passed
-                  ? "border-l-4 border-l-green-500 pl-2 md:pl-3"
-                  : "border-l-4 border-l-red-500 pl-2 md:pl-3"
-              }`}
-            >
+            <div className={outputAccent}>
               <div className="flex items-center gap-2 mb-2">
                 <span className="text-sm font-medium text-foreground">
                   Agent Tool Call
                 </span>
-                <SmallStatusBadge passed={passed} />
+                {showVerdict && <SmallStatusBadge passed={passed} />}
               </div>
               <div className="space-y-3">
                 {output.tool_calls.map((toolCall, index) => {
@@ -1221,15 +1262,39 @@ export function TestDetailView({
       )}
 
       {/* Show empty state if no history and no output */}
-      {history.length === 0 && !output && !hasJudgeResults && (
-        <div className="text-center py-8">
-          <p className="text-sm text-muted-foreground">
-            No conversation history available for this test
-          </p>
-        </div>
-      )}
+      {!isGeneralType &&
+        history.length === 0 &&
+        !output &&
+        !hasJudgeResults && (
+          <div className="text-center py-8">
+            <p className="text-sm text-muted-foreground">
+              No conversation history available for this test
+            </p>
+          </div>
+        )}
       <div ref={bottomRef} />
     </div>
+  );
+}
+
+// A draggable divider between two columns, wired to a useResizableWidth
+// hook's startDrag. Desktop-only — the side columns it sits between are
+// full-width and stacked on mobile, so there's nothing to resize there.
+export function ResizeHandle({
+  onMouseDown,
+  label,
+}: {
+  onMouseDown: (e: React.MouseEvent) => void;
+  label: string;
+}) {
+  return (
+    <div
+      role="separator"
+      aria-orientation="vertical"
+      aria-label={label}
+      onMouseDown={onMouseDown}
+      className="hidden md:block w-1 shrink-0 cursor-col-resize bg-border hover:bg-accent active:bg-accent transition-colors"
+    />
   );
 }
 
@@ -1276,8 +1341,16 @@ function EvaluatorPanelCard({
   const effectiveVariables =
     result.variable_values && typeof result.variable_values === "object"
       ? result.variable_values
-      : variableValues ?? null;
+      : (variableValues ?? null);
   const scale = evaluator?.output_config?.scale ?? null;
+  // The card falls back to binary whenever the row has no score, so a
+  // rating evaluator's scale must not be read as true/false here.
+  const binaryScale = binaryScaleFor(evaluator?.output_type, scale);
+  // The recorded value_name wins over the local scale for the label,
+  // because the local scale can belong to a newer evaluator version. The
+  // rubric still comes from the local scale: same resolution as
+  // ItemDetailDialog, which overrides the matching scale entry's name
+  // with the recorded one and keeps the rest of the entry.
   const valueName = result.value_name?.trim() || null;
   return (
     <EvaluatorVerdictCard
@@ -1305,13 +1378,15 @@ function EvaluatorPanelCard({
       trueLabel={
         result.match === true && valueName
           ? valueName
-          : getBinaryLabel(scale, true)
+          : getBinaryLabel(binaryScale, true)
       }
       falseLabel={
         result.match === false && valueName
           ? valueName
-          : getBinaryLabel(scale, false)
+          : getBinaryLabel(binaryScale, false)
       }
+      trueDescription={getBinaryDescription(binaryScale, true)}
+      falseDescription={getBinaryDescription(binaryScale, false)}
       ratingScale={toRatingScale(scale)}
       ratingLabel={valueName}
     />
@@ -1410,7 +1485,8 @@ export function EvaluationCriteriaPanel({
   // `result.variable_values` field isn't populated (older snapshots).
   // Match strictly by `evaluator_uuid` so a rename can't collide with a
   // different evaluator that happens to share the new name.
-  const variablesByUuid: Record<string, Record<string, string> | undefined> = {};
+  const variablesByUuid: Record<string, Record<string, string> | undefined> =
+    {};
   if (testCaseEvaluators) {
     for (const e of testCaseEvaluators) {
       if (e?.evaluator_uuid && e.variable_values) {
@@ -1435,64 +1511,67 @@ export function EvaluationCriteriaPanel({
         <h3 className="text-sm font-semibold text-foreground">Evaluators</h3>
       )}
 
-      {/* Tool-call test: the result (pass/fail + reasoning) shows first,
-          followed by the expected tool calls below it. The deterministic
-          tool-call match is binary, so we surface it through the same
-          `EvaluatorVerdictCard` (read mode) the response-test per-evaluator
-          cards use — name fixed to "Tool call test", verdict driven by the
-          top-level `passed` field, reasoning attached as the collapsible
-          explainer. While the run is still pending (`passed` null/undefined),
-          we fall back to the neutral reasoning strip so the card doesn't show
-          a misleading colour. */}
+      {/* Tool-call test: the expected tool calls first, then the answer
+          below them, so both kinds of answer sit in the same place. A
+          finished row carries a judge result for the Tool call correctness
+          evaluator, drawn by the same card a response test uses, so the
+          evaluator's own name and labels show rather than a fixed word.
+          Older runs carry no judge result and fall back to the run's own
+          pass or fail; while a run is still going there is neither, so only
+          the reasoning shows and no colour is claimed. */}
       {isToolCall && (
         <>
-          {typeof passed === "boolean" ? (
-            <EvaluatorVerdictCard
-              mode="read"
-              name="Tool call test"
-              outputType="binary"
-              enableLink={false}
-              match={passed}
-              reasoning={reasoning ?? null}
-            />
-          ) : (
-            <CollapsibleReasoningStrip
-              text={reasoning}
-              mutedBody={false}
-              leadingLabel="Reasoning"
-            />
-          )}
           <h3 className="text-sm font-semibold text-foreground">
             Expected Tool Calls
           </h3>
           {hasExpectedToolCalls ? (
-            <div className="space-y-2">
-              {evaluation!.tool_calls!.map((tc, i) => {
-                const { toolName, args } = normalizeToolCall(tc);
-                return (
-                  <ToolCallCard
-                    key={i}
-                    toolName={toolName}
-                    args={args}
-                    expected
-                  />
-                );
-              })}
-            </div>
+            <ClampedBlock>
+              <div className="space-y-2">
+                {evaluation!.tool_calls!.map((tc, i) => {
+                  const { toolName, args } = normalizeToolCall(tc);
+                  return (
+                    <ToolCallCard
+                      key={i}
+                      toolName={toolName}
+                      args={args}
+                      expected
+                    />
+                  );
+                })}
+              </div>
+            </ClampedBlock>
           ) : (
             <p className="text-xs text-muted-foreground">
               No expected tool calls specified
             </p>
           )}
+          {!hasJudgeResults &&
+            (typeof passed === "boolean" ? (
+              <EvaluatorVerdictCard
+                mode="read"
+                name="Tool call test"
+                outputType="binary"
+                enableLink={false}
+                match={passed}
+                reasoning={reasoning ?? null}
+              />
+            ) : (
+              <CollapsibleReasoningStrip
+                text={reasoning}
+                mutedBody={false}
+                leadingLabel="Reasoning"
+              />
+            ))}
         </>
       )}
 
-      {/* Response test, new format: per-evaluator cards. */}
-      {!isToolCall && hasJudgeResults && (
+      {/* Per-evaluator cards. A tool-call row reaches here too now that its
+          answer comes back as an ordinary evaluator result. */}
+      {hasJudgeResults && (
         <div className="space-y-3">
           {judgeResults!.map((jr, i) => {
             const ev = jr.evaluator_uuid
-              ? evaluatorsByUuid?.[jr.evaluator_uuid] ?? null
+              ? (evaluatorsByUuid?.[jr.evaluator_uuid] ?? null)
               : null;
             return (
               <EvaluatorPanelCard
@@ -1641,9 +1720,24 @@ export function ResultPager({
     "inline-flex items-center gap-1 px-3 py-1.5 rounded-md border border-border bg-background text-sm font-medium text-foreground hover:bg-muted disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors shrink-0";
   return (
     <div className="flex items-center gap-2">
-      <button type="button" onClick={onPrev} disabled={!hasPrev} className={btn}>
-        <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-          <path strokeLinecap="round" strokeLinejoin="round" d="M15 19l-7-7 7-7" />
+      <button
+        type="button"
+        onClick={onPrev}
+        disabled={!hasPrev}
+        className={btn}
+      >
+        <svg
+          className="w-4 h-4"
+          fill="none"
+          viewBox="0 0 24 24"
+          stroke="currentColor"
+          strokeWidth={2}
+        >
+          <path
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            d="M15 19l-7-7 7-7"
+          />
         </svg>
         Previous
       </button>
@@ -1652,12 +1746,52 @@ export function ResultPager({
           {currentIndex + 1} of {total}
         </span>
       )}
-      <button type="button" onClick={onNext} disabled={!hasNext} className={btn}>
+      <button
+        type="button"
+        onClick={onNext}
+        disabled={!hasNext}
+        className={btn}
+      >
         Next
-        <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+        <svg
+          className="w-4 h-4"
+          fill="none"
+          viewBox="0 0 24 24"
+          stroke="currentColor"
+          strokeWidth={2}
+        >
           <path strokeLinecap="round" strokeLinejoin="round" d="M9 5l7 7-7 7" />
         </svg>
       </button>
+    </div>
+  );
+}
+
+/**
+ * Shown in place of a verdict when a test produced no answer (a timeout, an
+ * HTTP error from the agent, an unreachable judge). Amber, not red: this is
+ * not the judge saying the answer was wrong.
+ */
+export function TestCouldNotRunNotice({ reason }: { reason?: string }) {
+  return (
+    <div className="p-4 md:p-6">
+      <div className="bg-amber-500/10 border border-amber-500/30 rounded-lg p-4">
+        <div className="flex items-center gap-2 mb-2">
+          <WarningTriangleIcon className="w-5 h-5 text-amber-500" />
+          <span className="font-medium text-amber-600 dark:text-amber-500">
+            This test could not be run
+          </span>
+        </div>
+        {reason && (
+          <p className="text-sm text-foreground whitespace-pre-wrap break-words">
+            {reason}
+          </p>
+        )}
+        <p className="mt-2 text-sm text-muted-foreground">
+          The agent gave no answer, so this test was not scored. It does not
+          count as a wrong answer.
+        </p>
+      </div>
     </div>
   );
 }

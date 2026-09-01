@@ -1,16 +1,39 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import confetti from "canvas-confetti";
 import { getBackendUrl } from "@/lib/api";
 import { EvaluatorVerdictCard } from "@/components/EvaluatorVerdictCard";
-import { getBinaryLabel, toRatingScale } from "@/lib/binaryLabels";
+import {
+  getBinaryDescription,
+  getBinaryLabel,
+  toRatingScale,
+} from "@/lib/binaryLabels";
 import { LlmItemPane } from "./item-panes/LlmItemPane";
 import { LlmGeneralItemPane } from "./item-panes/LlmGeneralItemPane";
 import { Section } from "./item-panes/shared";
 import { ConversationItemPane } from "./item-panes/ConversationItemPane";
+import { ToolCallItemPane } from "./item-panes/ToolCallItemPane";
 import { SttItemPane } from "./item-panes/SttItemPane";
+import { ExpectedToolCalls } from "./item-panes/ExpectedToolCalls";
 import { TtsItemPane } from "./item-panes/TtsItemPane";
+import {
+  ItemValueFilter,
+  matchesAllValueFilters,
+  usableValueFilters,
+  valueFilterEvaluators,
+  type ValueFilter,
+} from "./ItemValueFilter";
+import {
+  ITEM_PARAM,
+  readUrlParam,
+  useUrlValueFilters,
+  writeUrlParam,
+} from "./valueFilterUrl";
+import { scheduleScrollToFirstFieldError } from "./scrollToFieldError";
+import type { ReviewItem } from "./SendForReviewFlow";
+import { buildJobHumanScoreCards, readSavedValue } from "./jobHumanScores";
+import type { EvaluatorScoreCard } from "./EvaluatorScoreCards";
 
 function fireConfetti() {
   if (typeof window === "undefined") return;
@@ -37,6 +60,13 @@ type Job = {
   /** Backend marks the read-only viewer link state on completed jobs. */
   is_public?: boolean;
   view_token?: string | null;
+  /** Whether the per-item comments box is offered to the annotator.
+   * Absent means true, which is how every job created before this behaves. */
+  comments_enabled?: boolean;
+  /** How the per-evaluator reasoning box behaves for the annotator.
+   * Absent means "optional", which is how every job created before this
+   * behaves. */
+  reasoning_mode?: "optional" | "required" | "hidden";
 };
 
 type Annotator = { uuid: string; name: string };
@@ -54,6 +84,9 @@ type Evaluator = {
   description: string | null;
   evaluator_type: string;
   output_type: "binary" | "rating" | string;
+  /** When true the annotator may leave this one blank and still submit.
+   * Frozen on the job at creation time; absent means required. */
+  is_optional?: boolean;
   // Rating bounds returned by the backend (null/absent for binary
   // evaluators). Threaded into EvaluatorVerdictCard so the rating
   // buttons render `scale_min..scale_max` instead of the default 1..5.
@@ -81,6 +114,9 @@ export type Item = {
   payload: Record<string, unknown> | unknown;
   created_at: string;
   deleted_at: string | null;
+  /** True when this row's answer was a tool call rather than a written
+   * reply. Set by the backend; absent on an older response. */
+  is_tool_call?: boolean;
 };
 
 type Annotation = {
@@ -117,11 +153,29 @@ function fieldKey(itemId: string, evaluatorId: string): FieldKey {
   return `${itemId}:${evaluatorId}`;
 }
 
-function readSavedValue(v: unknown): unknown {
-  if (v && typeof v === "object" && "value" in (v as Record<string, unknown>)) {
-    return (v as Record<string, unknown>).value;
-  }
-  return v;
+/**
+ * The evaluators that apply to one row.
+ *
+ * A tool-call row is answered by the tool call evaluator alone: the AI judges
+ * read a written reply and there is none. Every other row is answered by
+ * everything except that one. This is the ONE place the rule lives — the
+ * cards on screen, the "is this row finished?" checks and the submit guard
+ * all ask here, so they cannot disagree.
+ */
+function evaluatorsForItem(
+  evaluators: Evaluator[],
+  item: { is_tool_call?: boolean } | null | undefined,
+): Evaluator[] {
+  const wantToolCall = item?.is_tool_call === true;
+  return evaluators.filter(
+    (ev) => (ev.evaluator_type === "tool-call") === wantToolCall,
+  );
+}
+
+/** The evaluators an annotator must answer before an item counts as done.
+ * Everything that asks "is this item finished?" goes through here. */
+function requiredOnly(evaluators: Evaluator[]): Evaluator[] {
+  return evaluators.filter((ev) => ev.is_optional !== true);
 }
 
 function readSavedComment(v: unknown): string {
@@ -171,6 +225,8 @@ export type AnnotationJobMeta = {
   annotator: { uuid: string; name: string };
   jobStatus: "pending" | "in_progress" | "completed";
   evaluators: { uuid: string; name: string }[];
+  /** One card per evaluator the annotator scored, for the read-only pages. */
+  humanScores: EvaluatorScoreCard[];
   /** Job UUID + share state, threaded through so the admin wrapper can render
    * the visibility toggle for the read-only viewer link. */
   job: {
@@ -204,11 +260,16 @@ export function jobStatusLabel(status: AnnotationJobMeta["jobStatus"]): string {
   return "Pending";
 }
 
+/** Stable empty lists so the visible-items memo doesn't rerun while loading. */
+const NO_ITEMS: Item[] = [];
+const NO_EVALUATORS: Evaluator[] = [];
+
 export function AnnotationJobView({
   token,
   mode,
   fillViewport = true,
   onLoaded,
+  onVisibleItemsChange,
 }: {
   token: string;
   mode: AnnotationJobMode;
@@ -216,6 +277,12 @@ export function AnnotationJobView({
   fillViewport?: boolean;
   /** Called once the job data is fetched. Useful for the admin wrapper to render task/annotator info above the card. */
   onLoaded?: (meta: AnnotationJobMeta) => void;
+  /**
+   * Called with the items the filters leave visible, so a signed-in page can
+   * offer to send exactly those for review. Only those pages pass it, so the
+   * annotator links that anyone can open never act on it.
+   */
+  onVisibleItemsChange?: (items: ReviewItem[]) => void;
 }) {
   const [state, setState] = useState<LoadState>({ status: "loading" });
   const [currentIndex, setCurrentIndex] = useState(0);
@@ -231,8 +298,17 @@ export function AnnotationJobView({
   );
   const [submitting, setSubmitting] = useState(false);
   const [topError, setTopError] = useState<string | null>(null);
+  // Admin-only "show items scored X" filter over the annotator's answers.
+  // Kept in the address bar so a reload keeps the same filters on.
+  const [valueFilters, setValueFilters] = useUrlValueFilters();
 
   const isReadOnlyMode = mode === "admin" || mode === "public-readonly";
+  // The filter is for whoever owns the task reviewing what came back. It is
+  // deliberately NOT keyed off `isReadOnlyMode`, which also covers the
+  // shared read-only link — that viewer gets the job as it was labelled,
+  // with no controls of their own. It also waits for the first label,
+  // since there is nothing to filter by on a job nobody has started.
+  const canFilterByValue = mode === "admin" && savedKeys.size > 0;
 
   const initialise = useCallback(
     (data: JobResponse) => {
@@ -257,6 +333,17 @@ export function AnnotationJobView({
       setItemComments(comments);
       setSavedComments(comments);
 
+      // A reload or a shared link names the item that was open; honour that
+      // over either default below, in every mode.
+      const urlItemId = readUrlParam(ITEM_PARAM);
+      const fromUrl = urlItemId
+        ? data.items.findIndex((it) => it.uuid === urlItemId)
+        : -1;
+      if (fromUrl >= 0) {
+        setCurrentIndex(fromUrl);
+        return;
+      }
+
       // Read-only views (admin, public-readonly) always start on the first
       // item — they're reviewing what's been labelled, not picking up where
       // the annotator left off. Write mode jumps to the first item that
@@ -266,7 +353,9 @@ export function AnnotationJobView({
         return;
       }
       const firstIncomplete = data.items.findIndex((it) =>
-        data.evaluators.some((ev) => !saved.has(fieldKey(it.uuid, ev.uuid))),
+        requiredOnly(evaluatorsForItem(data.evaluators, it)).some(
+          (ev) => !saved.has(fieldKey(it.uuid, ev.uuid)),
+        ),
       );
       setCurrentIndex(firstIncomplete >= 0 ? firstIncomplete : 0);
     },
@@ -311,6 +400,10 @@ export function AnnotationJobView({
           uuid: e.uuid,
           name: e.name,
         })),
+        humanScores: buildJobHumanScoreCards(
+          result.data.evaluators,
+          result.data.annotations,
+        ),
         job: {
           uuid: result.data.job.uuid,
           is_public: result.data.job.is_public ?? false,
@@ -329,6 +422,47 @@ export function AnnotationJobView({
       cancelled = true;
     };
   }, [token, initialise, onLoaded]);
+
+  // A filter change always lands the viewer on the first matching item.
+  const handleValueFilterChange = useCallback(
+    (next: ValueFilter[]) => {
+      setValueFilters(next);
+      setCurrentIndex(0);
+    },
+    [setValueFilters],
+  );
+
+  const allItems = state.status === "ok" ? state.data.items : NO_ITEMS;
+  const allEvaluators =
+    state.status === "ok" ? state.data.evaluators : NO_EVALUATORS;
+  // Only the items the annotator scored one of the picked values. An item
+  // with no answer for that evaluator never matches.
+  const visibleItems = useMemo(() => {
+    if (
+      !canFilterByValue ||
+      usableValueFilters(valueFilters, allEvaluators).length === 0
+    ) {
+      return allItems;
+    }
+    const scoresFor = (itemUuid: string, evaluatorId: string) => [
+      fields[fieldKey(itemUuid, evaluatorId)]?.value,
+    ];
+    return allItems.filter((it) =>
+      matchesAllValueFilters(it.uuid, valueFilters, allEvaluators, scoresFor),
+    );
+  }, [allItems, allEvaluators, fields, canFilterByValue, valueFilters]);
+
+  // Report the filtered list up so a signed-in page can offer to send exactly
+  // those items for review. The list is rebuilt whenever an answer changes,
+  // which would re-render the page around us on every keystroke, so only
+  // report when the items themselves actually differ.
+  const reportedItemsRef = useRef<string>("");
+  useEffect(() => {
+    const key = visibleItems.map((it) => it.uuid).join(",");
+    if (key === reportedItemsRef.current) return;
+    reportedItemsRef.current = key;
+    onVisibleItemsChange?.(visibleItems);
+  }, [visibleItems, onVisibleItemsChange]);
 
   const wrapperClass = fillViewport
     ? "h-screen bg-background text-foreground flex flex-col overflow-hidden"
@@ -363,10 +497,9 @@ export function AnnotationJobView({
     return (
       <div className={`${wrapperClass} items-center justify-center p-6`}>
         <div className="max-w-md w-full text-center space-y-3">
-          <div className="text-5xl font-bold">404</div>
-          <h1 className="text-lg font-semibold">Link not found</h1>
+          <h1 className="text-lg font-semibold">This link does not work</h1>
           <p className="text-sm text-muted-foreground">
-            This annotation link is invalid or has been removed
+            It is either wrong, or it has been removed.
           </p>
         </div>
       </div>
@@ -388,15 +521,18 @@ export function AnnotationJobView({
   // Inner view treats `isAdmin` as a generic read-only flag — both the admin
   // wrapper and the public read-only viewer should disable writes.
   const isAdmin = isReadOnlyMode;
-  const items = data.items;
   const evaluators = data.evaluators;
-  const total = items.length;
+  const total = visibleItems.length;
   const safeIndex = Math.min(Math.max(currentIndex, 0), Math.max(total - 1, 0));
-  const currentItem = items[safeIndex];
+  const currentItem = visibleItems[safeIndex];
 
   return (
     <AnnotateView
       data={data}
+      items={visibleItems}
+      valueFilters={valueFilters}
+      canFilterByValue={canFilterByValue}
+      onValueFilterChange={handleValueFilterChange}
       isAdmin={isAdmin}
       currentIndex={safeIndex}
       onJumpTo={setCurrentIndex}
@@ -423,6 +559,12 @@ export function AnnotationJobView({
 
 type ViewProps = {
   data: JobResponse;
+  /** The items to show — `data.items` unless the admin filter narrowed them. */
+  items: Item[];
+  valueFilters: ValueFilter[];
+  /** Admin view only — the shared read-only link gets no filter. */
+  canFilterByValue: boolean;
+  onValueFilterChange: (next: ValueFilter[]) => void;
   isAdmin: boolean;
   fillViewport: boolean;
   currentIndex: number;
@@ -449,6 +591,10 @@ type ViewProps = {
 
 function AnnotateView({
   data,
+  items,
+  valueFilters,
+  canFilterByValue,
+  onValueFilterChange,
   isAdmin,
   fillViewport,
   currentIndex,
@@ -470,9 +616,30 @@ function AnnotateView({
   token,
   onJobUpdate,
 }: ViewProps) {
-  const items = data.items;
   const total = items.length;
   const isCompleted = data.job.status === "completed";
+  // Both settings are frozen on the job. Absent keeps today's behaviour:
+  // the comments box is offered and reasoning is optional.
+  const commentsEnabled = data.job.comments_enabled !== false;
+  const reasoningMode = data.job.reasoning_mode ?? "optional";
+  const filterActive =
+    canFilterByValue &&
+    usableValueFilters(valueFilters, data.evaluators).length > 0;
+  const showValueFilter =
+    canFilterByValue && valueFilterEvaluators(data.evaluators).length > 0;
+  // 1-based position in the unfiltered list, so a filtered strip still shows
+  // each item's real number.
+  const originalIndexByUuid = useMemo(
+    () => new Map(data.items.map((it, i) => [it.uuid, i + 1])),
+    [data.items],
+  );
+
+  // Keep the address bar pointed at whichever item is open, from every way
+  // of getting there (initial load, Previous/Next, the sidebar, a filter
+  // change), so reloading or sharing the link lands back on it.
+  useEffect(() => {
+    writeUrlParam(ITEM_PARAM, currentItem?.uuid ?? null);
+  }, [currentItem?.uuid]);
 
   const prevStatus = useRef(data.job.status);
   useEffect(() => {
@@ -486,10 +653,22 @@ function AnnotateView({
     prevStatus.current = data.job.status;
   }, [data.job.status, isAdmin]);
 
-  const itemCompleted = useCallback(
-    (itemId: string) =>
-      evaluators.every((ev) => savedKeys.has(fieldKey(itemId, ev.uuid))),
-    [evaluators, savedKeys],
+  // Which evaluators apply depends on the row, so these are looked up by
+  // item id rather than held as one list.
+  const itemById = useMemo(() => {
+    const m = new Map<string, Item>();
+    for (const it of data.items) m.set(it.uuid, it);
+    return m;
+  }, [data.items]);
+  const evaluatorsFor = useCallback(
+    (itemId: string) => evaluatorsForItem(evaluators, itemById.get(itemId)),
+    [evaluators, itemById],
+  );
+  // Optional evaluators may be left blank, so every "is this item finished?"
+  // question is asked of the required ones only.
+  const requiredEvaluatorsFor = useCallback(
+    (itemId: string) => requiredOnly(evaluatorsFor(itemId)),
+    [evaluatorsFor],
   );
 
   // Shared answered / dirty checks, so the submit guard, the navigate guard,
@@ -498,10 +677,55 @@ function AnnotateView({
     !!f && f.value !== undefined && f.value !== null && f.value !== "";
   const evaluatorAnswered = (itemId: string, ev: Evaluator) =>
     hasFieldValue(fields[fieldKey(itemId, ev.uuid)]);
+
+  // A row counts as finished only when every required evaluator is saved,
+  // something was actually saved for it (a task whose evaluators are all
+  // optional would otherwise read as finished before anyone touched it),
+  // and no answer is sitting on screen unsaved. That last part matters for
+  // optional evaluators: answering one on a row that is already saved has
+  // to leave the row unfinished, or the new answer is silently dropped
+  // when the annotator moves on.
+  const itemCompleted = useCallback(
+    (itemId: string) => {
+      const applicable = evaluatorsFor(itemId);
+      const savedFor = (ev: Evaluator) =>
+        savedKeys.has(fieldKey(itemId, ev.uuid));
+      if (!requiredOnly(applicable).every(savedFor)) return false;
+      if (!applicable.some(savedFor)) return false;
+      return !applicable.some(
+        (ev) => evaluatorAnswered(itemId, ev) && !savedFor(ev),
+      );
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [evaluatorsFor, savedKeys, fields],
+  );
   const commentChangedFor = (itemId: string) =>
-    (itemComments[itemId] ?? "").trim() !== (savedComments[itemId] ?? "").trim();
+    (itemComments[itemId] ?? "").trim() !==
+    (savedComments[itemId] ?? "").trim();
+
+  // Labels the annotator touched in this sitting. A job that asks for
+  // reasoning asks for it on these only: a label that arrived already
+  // answered (a bulk upload of existing labels can carry a score with no
+  // reasoning) is not the annotator's to explain, and asking would leave
+  // them unable to save the item at all.
+  const [touchedKeys, setTouchedKeys] = useState<Set<FieldKey>>(new Set());
+  // Labels whose reasoning box is empty, marked red after a save was
+  // refused. Emptied as soon as the annotator starts typing in one.
+  const [missingReasoningKeys, setMissingReasoningKeys] = useState<
+    Set<FieldKey>
+  >(new Set());
+  const evaluatorsPaneRef = useRef<HTMLDivElement | null>(null);
 
   const setField = (key: FieldKey, partial: Partial<FieldValue>) => {
+    setTouchedKeys((prev) => new Set(prev).add(key));
+    if (typeof partial.comment === "string" && partial.comment.trim()) {
+      setMissingReasoningKeys((prev) => {
+        if (!prev.has(key)) return prev;
+        const next = new Set(prev);
+        next.delete(key);
+        return next;
+      });
+    }
     setFields((prev) => ({
       ...prev,
       [key]: {
@@ -511,6 +735,27 @@ function AnnotateView({
       },
     }));
   };
+
+  /** Labels on this item the annotator answered in this sitting and left
+   * without reasoning, on a job that requires it. */
+  const reasoningMissingFor = (itemId: string): FieldKey[] => {
+    if (reasoningMode !== "required") return [];
+    return evaluatorsFor(itemId)
+      .map((ev) => fieldKey(itemId, ev.uuid))
+      .filter(
+        (k) =>
+          touchedKeys.has(k) &&
+          hasFieldValue(fields[k]) &&
+          !(fields[k]?.comment ?? "").trim(),
+      );
+  };
+
+  // Red borders are painted first, then the first one is scrolled into view,
+  // the same as the item dialogs do with their invalid fields.
+  useEffect(() => {
+    if (missingReasoningKeys.size === 0) return;
+    return scheduleScrollToFirstFieldError(evaluatorsPaneRef.current);
+  }, [missingReasoningKeys]);
 
   // `advance` controls the auto-jump to the next item. It's true for the
   // explicit "Submit & Next" button, and false when we save silently because
@@ -524,14 +769,30 @@ function AnnotateView({
     if (!currentItem || submitting) return false;
     setTopError(null);
 
+    // Nothing is sent until every label answered in this sitting has its
+    // reasoning. The boxes go red and the first one is scrolled to, so the
+    // annotator is told where to write rather than only that something is
+    // wrong.
+    const missing = reasoningMissingFor(currentItem.uuid);
+    if (missing.length > 0) {
+      setMissingReasoningKeys(new Set(missing));
+      return false;
+    }
+    setMissingReasoningKeys(new Set());
+
     const annotationsBody: {
       evaluator_id: string | null;
       value: Record<string, unknown>;
     }[] = [];
-    for (const ev of evaluators) {
+    // The row's own evaluators, not the task's whole list: an AI judge that
+    // does not apply to this row has no answer and would refuse the save.
+    for (const ev of evaluatorsFor(currentItem.uuid)) {
       const k = fieldKey(currentItem.uuid, ev.uuid);
       const f = fields[k];
       if (!hasFieldValue(f)) {
+        // A blank optional evaluator is simply not sent; a blank required
+        // one means there is nothing valid to save yet.
+        if (ev.is_optional === true) continue;
         return false;
       }
       annotationsBody.push({
@@ -580,8 +841,9 @@ function AnnotateView({
       }
 
       const justSaved = new Set<FieldKey>();
-      for (const ev of evaluators) {
-        justSaved.add(fieldKey(currentItem.uuid, ev.uuid));
+      for (const a of annotationsBody) {
+        if (a.evaluator_id)
+          justSaved.add(fieldKey(currentItem.uuid, a.evaluator_id));
       }
       setSavedKeys((prev) => {
         const next = new Set(prev);
@@ -605,8 +867,10 @@ function AnnotateView({
       }
 
       if (advance) {
+        // Asked of the row's own evaluators, so a tool-call row already
+        // answered is not offered again as the next unfinished one.
         const isItemDone = (itemId: string) =>
-          evaluators.every((ev) => {
+          requiredEvaluatorsFor(itemId).every((ev) => {
             const k = fieldKey(itemId, ev.uuid);
             return justSaved.has(k) || savedKeys.has(k);
           });
@@ -625,6 +889,10 @@ function AnnotateView({
   // Target index the annotator is trying to reach while the current item has
   // partial, un-saveable progress. Non-null shows the confirmation overlay.
   const [pendingNav, setPendingNav] = useState<number | null>(null);
+  // Why the item cannot be saved, so the warning says the right thing.
+  const [pendingNavReason, setPendingNavReason] = useState<
+    "unanswered" | "reasoning"
+  >("unanswered");
 
   // Every way of leaving the current item (Previous, Next, the index list)
   // routes through here.
@@ -643,9 +911,18 @@ function AnnotateView({
     if (!isAdmin && currentItem) {
       const uuid = currentItem.uuid;
       if (!itemCompleted(uuid)) {
+        // Reasoning is missing, so this item cannot be saved. Offer the
+        // leave-without-saving choice rather than refusing to move, which
+        // would strand the annotator on an item they cannot finish and
+        // cannot leave.
+        if (reasoningMissingFor(uuid).length > 0) {
+          setPendingNavReason("reasoning");
+          setPendingNav(target);
+          return;
+        }
         if (
-          evaluators.length > 0 &&
-          evaluators.every((ev) => evaluatorAnswered(uuid, ev))
+          evaluatorsFor(uuid).length > 0 &&
+          requiredEvaluatorsFor(uuid).every((ev) => evaluatorAnswered(uuid, ev))
         ) {
           const ok = await handleSubmitItem({ advance: false });
           if (!ok) return;
@@ -653,9 +930,10 @@ function AnnotateView({
           return;
         }
         if (
-          evaluators.some((ev) => evaluatorAnswered(uuid, ev)) ||
+          evaluatorsFor(uuid).some((ev) => evaluatorAnswered(uuid, ev)) ||
           commentChangedFor(uuid)
         ) {
+          setPendingNavReason("unanswered");
           setPendingNav(target);
           return;
         }
@@ -733,7 +1011,7 @@ function AnnotateView({
               Previous
             </button>
             <span className="text-sm text-muted-foreground tabular-nums px-2">
-              Item {Math.min(currentIndex + 1, Math.max(total, 1))} of {total}
+              Item {Math.min(currentIndex + 1, total)} of {total}
             </span>
             <button
               onClick={() => navigateTo(Math.min(total - 1, currentIndex + 1))}
@@ -747,25 +1025,18 @@ function AnnotateView({
             {!isAdmin &&
               (() => {
                 const currentItemSaved = currentItem
-                  ? evaluators.every((ev) =>
-                      savedKeys.has(fieldKey(currentItem.uuid, ev.uuid)),
-                    )
+                  ? itemCompleted(currentItem.uuid)
                   : false;
                 const unsavedCount = items.reduce(
-                  (n, it) =>
-                    evaluators.every((ev) =>
-                      savedKeys.has(fieldKey(it.uuid, ev.uuid)),
-                    )
-                      ? n
-                      : n + 1,
+                  (n, it) => (itemCompleted(it.uuid) ? n : n + 1),
                   0,
                 );
                 const isLastUnsaved =
                   !!currentItem && !currentItemSaved && unsavedCount === 1;
                 const allEvaluatorsAnswered =
                   !!currentItem &&
-                  evaluators.length > 0 &&
-                  evaluators.every((ev) =>
+                  evaluatorsFor(currentItem.uuid).length > 0 &&
+                  requiredEvaluatorsFor(currentItem.uuid).every((ev) =>
                     evaluatorAnswered(currentItem.uuid, ev),
                   );
                 const disabled =
@@ -778,7 +1049,7 @@ function AnnotateView({
                       ? "Mark as complete"
                       : "Submit & Next";
                 const tooltip = !allEvaluatorsAnswered
-                  ? "Judgements should be given for all evaluators before submitting"
+                  ? "Judgements should be given for all required evaluators before submitting"
                   : undefined;
                 return (
                   <button
@@ -794,6 +1065,16 @@ function AnnotateView({
           </div>
         </header>
 
+        {showValueFilter && (
+          <div className="border-b border-border px-4 md:px-6 py-2.5 flex items-center gap-2 flex-wrap">
+            <ItemValueFilter
+              evaluators={data.evaluators}
+              filters={valueFilters}
+              onChange={onValueFilterChange}
+            />
+          </div>
+        )}
+
         {topError && (
           <div className="mx-4 md:mx-6 mt-3 rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-500">
             {topError}
@@ -807,11 +1088,12 @@ function AnnotateView({
               {items.map((it, i) => {
                 const done = itemCompleted(it.uuid);
                 const isCurrent = i === currentIndex;
+                const position = originalIndexByUuid.get(it.uuid);
                 return (
                   <button
                     key={it.uuid}
                     onClick={() => navigateTo(i)}
-                    title={`Item ${i + 1}${done ? " (completed)" : ""}`}
+                    title={`Item ${position}${done ? " (completed)" : ""}`}
                     className={`h-10 w-full rounded-md border text-sm font-medium transition-colors cursor-pointer flex items-center justify-center ${
                       isCurrent
                         ? "border-foreground bg-foreground text-background"
@@ -820,7 +1102,7 @@ function AnnotateView({
                           : "border-border bg-background text-foreground hover:bg-muted/50"
                     }`}
                   >
-                    {i + 1}
+                    {position}
                   </button>
                 );
               })}
@@ -833,11 +1115,12 @@ function AnnotateView({
                 {items.map((it, i) => {
                   const done = itemCompleted(it.uuid);
                   const isCurrent = i === currentIndex;
+                  const position = originalIndexByUuid.get(it.uuid);
                   return (
                     <button
                       key={it.uuid}
                       onClick={() => navigateTo(i)}
-                      title={`Item ${i + 1}${done ? " (completed)" : ""}`}
+                      title={`Item ${position}${done ? " (completed)" : ""}`}
                       className={`h-10 w-full rounded-md border text-sm font-medium transition-colors cursor-pointer flex items-center justify-center ${
                         isCurrent
                           ? "border-foreground bg-foreground text-background"
@@ -846,7 +1129,7 @@ function AnnotateView({
                             : "border-border bg-background text-foreground hover:bg-muted/50"
                       }`}
                     >
-                      {i + 1}
+                      {position}
                     </button>
                   );
                 })}
@@ -857,13 +1140,18 @@ function AnnotateView({
           <main className="flex-1 flex flex-col md:flex-row min-h-0 overflow-y-auto md:overflow-hidden">
             {!currentItem ? (
               <div className="flex items-center justify-center h-full p-8 text-sm text-muted-foreground w-full">
-                No items in this job.
+                {filterActive
+                  ? "No items match this filter."
+                  : "No items in this job."}
               </div>
             ) : data.task.type === "stt" || data.task.type === "tts" ? (
               // STT/TTS show compact inputs (short transcripts, or text +
               // an audio clip) side-by-side with the evaluators; keep a
               // single outer scroll container so they stay aligned.
-              <div className="p-4 md:p-6 grid grid-cols-1 md:grid-cols-2 gap-4 md:gap-6 w-full md:overflow-y-auto">
+              <div
+                ref={evaluatorsPaneRef}
+                className="p-4 md:p-6 grid grid-cols-1 md:grid-cols-2 gap-4 md:gap-6 w-full md:overflow-y-auto"
+              >
                 <ItemPane item={currentItem} taskType={data.task.type} />
                 <EvaluatorsPane
                   evaluators={evaluators}
@@ -871,6 +1159,9 @@ function AnnotateView({
                   fields={fields}
                   setField={setField}
                   readOnly={isAdmin}
+                  commentsEnabled={commentsEnabled}
+                  reasoningMode={reasoningMode}
+                  missingReasoningKeys={missingReasoningKeys}
                   itemComment={itemComments[currentItem.uuid] ?? ""}
                   onItemCommentChange={(s) =>
                     setItemComments((prev) => ({
@@ -889,11 +1180,16 @@ function AnnotateView({
                 <div
                   className={`${
                     isAdmin ? "md:flex-[6]" : "md:flex-[7]"
-                  } md:min-h-0 md:overflow-y-auto md:border-r border-border px-4 pb-4 md:px-6 md:pb-6`}
+                  } md:min-h-0 md:overflow-y-auto md:border-r border-border px-4 md:px-6 ${
+                    itemPaneHasOwnPadding(data.task.type)
+                      ? "pb-4 md:pb-6"
+                      : "py-4 md:py-6"
+                  }`}
                 >
                   <ItemPane item={currentItem} taskType={data.task.type} />
                 </div>
                 <div
+                  ref={evaluatorsPaneRef}
                   className={`${
                     isAdmin ? "md:flex-[4]" : "md:flex-[3]"
                   } md:min-h-0 md:overflow-y-auto p-4 md:p-6`}
@@ -904,6 +1200,9 @@ function AnnotateView({
                     fields={fields}
                     setField={setField}
                     readOnly={isAdmin}
+                    commentsEnabled={commentsEnabled}
+                    reasoningMode={reasoningMode}
+                    missingReasoningKeys={missingReasoningKeys}
                     itemComment={itemComments[currentItem.uuid] ?? ""}
                     onItemCommentChange={(s) =>
                       setItemComments((prev) => ({
@@ -931,8 +1230,9 @@ function AnnotateView({
               Review incomplete
             </h3>
             <p className="text-sm text-muted-foreground mt-1">
-              This sample is not completely reviewed yet and a few questions are
-              still unanswered. If you leave, your answers will not be saved.
+              {pendingNavReason === "reasoning"
+                ? "This sample cannot be saved yet because some labels still need reasoning. If you leave, your answers will not be saved."
+                : "This sample is not completely reviewed yet and a few questions are still unanswered. If you leave, your answers will not be saved."}
             </p>
             <div className="mt-5 flex items-center justify-end gap-2 md:gap-3">
               <button
@@ -960,6 +1260,17 @@ function AnnotateView({
   );
 }
 
+/**
+ * Whether an item pane draws its own padding. The conversation renderer
+ * (`TestDetailView`, behind the llm and conversation panes) already pads
+ * itself, so its container adds only the bottom. Every other pane starts
+ * flush against its container and needs padding above and below, or its
+ * first card sits against the top edge.
+ */
+export function itemPaneHasOwnPadding(taskType: Task["type"]): boolean {
+  return taskType === "llm" || taskType === "conversation";
+}
+
 export function ItemPane({
   item,
   taskType,
@@ -970,9 +1281,13 @@ export function ItemPane({
   const payload = (item.payload ?? {}) as Record<string, unknown>;
   if (taskType === "stt") return <SttItemPane payload={payload} />;
   if (taskType === "tts") return <TtsItemPane payload={payload} />;
-  if (taskType === "llm") return <LlmItemPane payload={payload} />;
+  // A single agent response item is input and output, never a conversation,
+  // so its own pane draws the tool call too. Only a next-reply item swaps to
+  // the tool-call pane, which reads `chat_history` / `agent_response`.
   if (taskType === "llm-general")
     return <LlmGeneralItemPane payload={payload} />;
+  if (item.is_tool_call === true) return <ToolCallItemPane payload={payload} />;
+  if (taskType === "llm") return <LlmItemPane payload={payload} />;
   if (taskType === "conversation")
     return <ConversationItemPane payload={payload} />;
   return (
@@ -992,6 +1307,9 @@ function EvaluatorsPane({
   fields,
   setField,
   readOnly,
+  commentsEnabled,
+  reasoningMode,
+  missingReasoningKeys,
   itemComment,
   onItemCommentChange,
 }: {
@@ -1000,6 +1318,12 @@ function EvaluatorsPane({
   fields: Record<FieldKey, FieldValue>;
   setField: (key: FieldKey, partial: Partial<FieldValue>) => void;
   readOnly: boolean;
+  /** Job setting: false hides the comments box from the annotator. */
+  commentsEnabled: boolean;
+  /** Job setting: how the per-evaluator reasoning box behaves in write mode. */
+  reasoningMode: "optional" | "required" | "hidden";
+  /** Labels whose empty reasoning box refused the last save, marked red. */
+  missingReasoningKeys: Set<FieldKey>;
   /** Current free-text comment for this item — backed by the
    * `evaluator_id IS NULL` annotation slot. */
   itemComment: string;
@@ -1024,7 +1348,11 @@ function EvaluatorsPane({
   ) : null;
 
   const trimmedComment = itemComment.trim();
-  const showCommentBlock = readOnly ? trimmedComment.length > 0 : true;
+  // Read-only views show a comment only when one was written, so a job with
+  // comments switched off has nothing to show there either way.
+  const showCommentBlock = readOnly
+    ? trimmedComment.length > 0
+    : commentsEnabled;
   const commentBlock = showCommentBlock ? (
     <div className="space-y-1.5">
       <h3 className="text-sm font-semibold">
@@ -1049,6 +1377,7 @@ function EvaluatorsPane({
   if (evaluators.length === 0) {
     return (
       <div className="space-y-3">
+        <ExpectedToolCalls payload={itemPayload} />
         {descriptionBlock}
         {commentBlock}
         <div className="border border-border rounded-xl p-4 text-sm text-muted-foreground">
@@ -1077,11 +1406,17 @@ function EvaluatorsPane({
 
   return (
     <div className="space-y-3 pb-4 md:pb-6">
+      <ExpectedToolCalls payload={itemPayload} />
       {descriptionBlock}
       {commentBlock}
-      {evaluators.map((ev) => {
+      {evaluatorsForItem(evaluators, item).map((ev) => {
         const k = fieldKey(item.uuid, ev.uuid);
         const f = fields[k];
+        // Reviewing what came back: an optional evaluator the annotator
+        // skipped has nothing to show, so drop the card entirely.
+        const blank =
+          !f || f.value === undefined || f.value === null || f.value === "";
+        if (readOnly && ev.is_optional === true && blank) return null;
         const variableValues = itemEvaluatorVariables[ev.uuid];
         const outputType =
           ev.output_type === "binary" || ev.output_type === "rating"
@@ -1110,6 +1445,10 @@ function EvaluatorsPane({
           outputType === "binary" ? getBinaryLabel(scale, true) : null;
         const falseLabel =
           outputType === "binary" ? getBinaryLabel(scale, false) : null;
+        const trueDescription =
+          outputType === "binary" ? getBinaryDescription(scale, true) : null;
+        const falseDescription =
+          outputType === "binary" ? getBinaryDescription(scale, false) : null;
         const ratingScale =
           outputType === "rating" ? toRatingScale(scale) : null;
 
@@ -1121,6 +1460,7 @@ function EvaluatorsPane({
               key={ev.uuid}
               mode="read"
               name={ev.name}
+              isOptional={ev.is_optional === true}
               description={ev.description}
               outputType={outputType}
               evaluatorUuid={ev.uuid}
@@ -1140,6 +1480,8 @@ function EvaluatorsPane({
               reasoning={typeof f?.comment === "string" ? f.comment : null}
               trueLabel={trueLabel}
               falseLabel={falseLabel}
+              trueDescription={trueDescription}
+              falseDescription={falseDescription}
               ratingScale={ratingScale}
             />
           );
@@ -1149,6 +1491,7 @@ function EvaluatorsPane({
             key={ev.uuid}
             mode="write"
             name={ev.name}
+            isOptional={ev.is_optional === true}
             description={ev.description}
             outputType={outputType}
             evaluatorUuid={ev.uuid}
@@ -1157,10 +1500,14 @@ function EvaluatorsPane({
             variableValues={variableValues}
             value={f?.value as boolean | number | undefined}
             comment={typeof f?.comment === "string" ? f.comment : ""}
+            reasoningMissing={missingReasoningKeys.has(k)}
+            reasoningMode={reasoningMode}
             onValueChange={(v) => setField(k, { value: v })}
             onCommentChange={(s) => setField(k, { comment: s })}
             trueLabel={trueLabel}
             falseLabel={falseLabel}
+            trueDescription={trueDescription}
+            falseDescription={falseDescription}
             ratingScale={ratingScale}
           />
         );

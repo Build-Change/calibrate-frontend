@@ -20,12 +20,12 @@
 // other callers (tool-call verdicts in test-results/shared.tsx) reuse the
 // exact same toggle visual without duplicating it.
 
-import Link from "next/link";
 import { useState } from "react";
 import {
   DEFAULT_BINARY_FALSE_LABEL,
   DEFAULT_BINARY_TRUE_LABEL,
 } from "@/lib/binaryLabels";
+import { EvaluatorPreviewModal } from "@/components/evaluators/EvaluatorPreviewModal";
 
 export type EvaluatorOutputType = "binary" | "rating";
 
@@ -39,6 +39,9 @@ type CommonProps = {
    * specific evaluator version so it stays visually distinct from the
    * evaluator's display name. */
   versionLabel?: string | null;
+  /** Marks the evaluator as one an annotator may leave blank. Shown as
+   * a muted pill beside the name, same shape as the version chip. */
+  isOptional?: boolean;
   /** "binary" → Correct/Wrong, "rating" → 1..scaleMax buttons. */
   outputType: EvaluatorOutputType;
   /** Evaluator uuid — used for linking the name to its detail page. */
@@ -54,11 +57,17 @@ type CommonProps = {
   /** Custom labels for binary verdicts. Defaults to Correct / Wrong. */
   trueLabel?: string | null;
   falseLabel?: string | null;
-  /** Rating-scale entries with per-level display names. When present we
-   * also show the label next to each rating button and beside the
-   * score / max pill so annotators see what each number means. */
+  /** Per-option rubric for binary verdicts, authored on the evaluator
+   * version. Shown under the option in write mode, and under the verdict
+   * in read mode. Optional — nothing renders when absent. */
+  trueDescription?: string | null;
+  falseDescription?: string | null;
+  /** Rating-scale entries with per-level display names and optional
+   * per-level rubrics. When names are present we also show the label
+   * next to each rating button and beside the score / max pill so
+   * annotators see what each number means. */
   ratingScale?:
-    | { value: number; name?: string | null }[]
+    | { value: number; name?: string | null; description?: string | null }[]
     | null;
   /** Pre-resolved label for the rating verdict pill. Wins over the
    * `ratingScale` lookup so callers can surface a backend-resolved
@@ -89,6 +98,11 @@ type WriteProps = CommonProps & {
   onCommentChange?: (s: string) => void;
   /** Renders the controls but disables interaction (e.g. saving in flight). */
   disabled?: boolean;
+  /** How the reasoning box behaves on this job. Absent means optional, which is how every job created before this behaves. */
+  reasoningMode?: "optional" | "required" | "hidden";
+  /** Marks the reasoning box red, after a save was refused because it is
+   * empty on a job that requires reasoning. */
+  reasoningMissing?: boolean;
 };
 
 export type EvaluatorVerdictCardProps = ReadProps | WriteProps;
@@ -152,7 +166,21 @@ export function EvaluatorVerdictCard(props: EvaluatorVerdictCardProps) {
 
   const [open, setOpen] = useState(false);
 
+  // The evaluator whose prompt is on show, opened from the name in the
+  // header. Null until the name is clicked. Only relevant when the card
+  // was rendered with `enableLink` — see NameLabel.
+  const [previewEvaluator, setPreviewEvaluator] = useState<{
+    uuid: string;
+    name: string;
+  } | null>(null);
+
   const surface = evaluatorCardSurfaceClass(tone);
+
+  // Read mode has no option buttons, so the per-option rubric that write
+  // mode shows under every choice collapses to just the one for the
+  // verdict that was actually given.
+  const verdictDescription =
+    props.mode === "read" ? readVerdictDescription(props) : null;
 
   return (
     <div className={`${surface} p-3 space-y-3`}>
@@ -160,15 +188,27 @@ export function EvaluatorVerdictCard(props: EvaluatorVerdictCardProps) {
           on its own row below so it can use the full card width. */}
       <div className="space-y-1">
         <div className="flex items-center justify-between gap-2">
-          <div className="flex-1 min-w-0 flex items-center gap-2 flex-wrap">
-            <NameLabel
-              name={props.name}
-              uuid={props.evaluatorUuid}
-              enableLink={props.enableLink}
-            />
+          {/* Name and version pill on one line. A long name is shortened
+              with an ellipsis so the version pill always stays whole: it
+              used to be clipped mid-character by a sideways scroll box
+              whose scrollbar was hidden, which just looked broken. */}
+          <div className="flex-1 min-w-0 flex items-center gap-1.5">
+            <span className="min-w-0 truncate" title={props.name}>
+              <NameLabel
+                name={props.name}
+                uuid={props.evaluatorUuid}
+                enableLink={props.enableLink}
+                onOpenPreview={setPreviewEvaluator}
+              />
+            </span>
             {props.versionLabel && (
-              <span className="font-mono text-[10px] px-1.5 py-0.5 rounded-md border border-foreground/20 bg-background text-foreground">
+              <span className="flex-shrink-0 font-mono text-[10px] px-1.5 py-0.5 rounded-md border border-foreground/20 bg-background text-foreground whitespace-nowrap">
                 {props.versionLabel}
+              </span>
+            )}
+            {props.isOptional && (
+              <span className="flex-shrink-0 text-[10px] px-1.5 py-0.5 rounded-md border border-border bg-muted/40 text-muted-foreground whitespace-nowrap font-medium">
+                Optional
               </span>
             )}
           </div>
@@ -203,6 +243,11 @@ export function EvaluatorVerdictCard(props: EvaluatorVerdictCardProps) {
             {props.description}
           </p>
         )}
+        {verdictDescription && (
+          <p className="text-xs text-muted-foreground whitespace-pre-wrap break-words border-l-2 border-border pl-2">
+            {verdictDescription}
+          </p>
+        )}
       </div>
 
       {props.mode === "write" && (
@@ -216,16 +261,22 @@ export function EvaluatorVerdictCard(props: EvaluatorVerdictCardProps) {
             disabled={props.disabled}
             trueLabel={props.trueLabel}
             falseLabel={props.falseLabel}
+            trueDescription={props.trueDescription}
+            falseDescription={props.falseDescription}
             ratingScale={props.ratingScale}
           />
           {hasVariables && (
             <VariableValuesBlock values={props.variableValues!} />
           )}
-          <WriteReasoning
-            value={props.comment ?? ""}
-            onChange={(s) => props.onCommentChange?.(s)}
-            disabled={props.disabled}
-          />
+          {props.reasoningMode !== "hidden" && (
+            <WriteReasoning
+              value={props.comment ?? ""}
+              onChange={(s) => props.onCommentChange?.(s)}
+              disabled={props.disabled}
+              required={props.reasoningMode === "required"}
+              missing={props.reasoningMissing}
+            />
+          )}
         </>
       )}
 
@@ -246,6 +297,12 @@ export function EvaluatorVerdictCard(props: EvaluatorVerdictCardProps) {
           )}
         </div>
       )}
+
+      <EvaluatorPreviewModal
+        evaluatorUuid={previewEvaluator?.uuid ?? null}
+        evaluatorName={previewEvaluator?.name}
+        onClose={() => setPreviewEvaluator(null)}
+      />
     </div>
   );
 }
@@ -254,21 +311,26 @@ function NameLabel({
   name,
   uuid,
   enableLink,
+  onOpenPreview,
 }: {
   name: string;
   uuid?: string;
   enableLink?: boolean;
+  onOpenPreview: (evaluator: { uuid: string; name: string }) => void;
 }) {
   const cls =
-    "text-sm font-medium text-foreground break-words inline-block max-w-full align-top";
+    // Stays inline so the wrapper around it can shorten a long name with an
+    // ellipsis and keep the version pill beside it whole.
+    "text-sm font-medium text-foreground align-middle";
   if (enableLink && uuid) {
     return (
-      <Link
-        href={`/evaluators/${uuid}`}
+      <button
+        type="button"
+        onClick={() => onOpenPreview({ uuid, name })}
         className={`${cls} hover:underline underline-offset-2 cursor-pointer`}
       >
         {name}
-      </Link>
+      </button>
     );
   }
   return <span className={cls}>{name}</span>;
@@ -298,8 +360,8 @@ function ReadVerdictPill({
   if (outputType === "binary") {
     if (match === null || match === undefined) return null;
     const label = match
-      ? (trueLabel?.trim() || DEFAULT_BINARY_TRUE_LABEL)
-      : (falseLabel?.trim() || DEFAULT_BINARY_FALSE_LABEL);
+      ? trueLabel?.trim() || DEFAULT_BINARY_TRUE_LABEL
+      : falseLabel?.trim() || DEFAULT_BINARY_FALSE_LABEL;
     return (
       <span
         className={`flex-shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium ${
@@ -337,21 +399,42 @@ function ReadVerdictPill({
     ratingLabel?.trim() ||
     ratingScale?.find((e) => e.value === score)?.name?.trim() ||
     null;
+  // One pill, not two: the label already says what the score means, so the
+  // number only shows when the scale has no name for it.
   return (
-    <>
-      <span
-        className={`flex-shrink-0 inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-medium ${toneClass}`}
-      >
-        {scaleMax !== undefined ? `${score} / ${scaleMax}` : `Score: ${score}`}
-      </span>
-      {resolvedRatingLabel && (
-        <span
-          className={`flex-shrink-0 inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-medium ${toneClass}`}
-        >
-          {resolvedRatingLabel}
-        </span>
-      )}
-    </>
+    <span
+      className={`flex-shrink-0 inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-medium ${toneClass}`}
+    >
+      {resolvedRatingLabel ??
+        (scaleMax !== undefined ? `${score} / ${scaleMax}` : `Score: ${score}`)}
+    </span>
+  );
+}
+
+// Shared classes for an option button that carries a rubric underneath.
+// Left-aligned so the description has room to wrap, `flex-1` so a row of
+// options shares the width evenly, and `min-w-40` so they wrap to the
+// next line rather than squeezing the text into a column.
+const DESCRIBED_OPTION_BTN =
+  "flex-1 min-w-40 text-left rounded-md border px-3 py-2 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed";
+
+function OptionDescription({
+  text,
+  active,
+  activeClass,
+}: {
+  text: string;
+  active: boolean;
+  activeClass: string;
+}) {
+  return (
+    <span
+      className={`block text-xs font-normal leading-snug mt-1 whitespace-pre-wrap break-words ${
+        active ? activeClass : "text-muted-foreground"
+      }`}
+    >
+      {text}
+    </span>
   );
 }
 
@@ -364,6 +447,8 @@ function WriteControls({
   disabled,
   trueLabel,
   falseLabel,
+  trueDescription,
+  falseDescription,
   ratingScale,
 }: {
   outputType: EvaluatorOutputType;
@@ -374,36 +459,68 @@ function WriteControls({
   disabled?: boolean;
   trueLabel?: string | null;
   falseLabel?: string | null;
-  ratingScale?: { value: number; name?: string | null }[] | null;
+  trueDescription?: string | null;
+  falseDescription?: string | null;
+  ratingScale?:
+    | { value: number; name?: string | null; description?: string | null }[]
+    | null;
 }) {
   if (outputType === "binary") {
-    const baseBtn =
-      "h-9 px-4 rounded-md text-sm font-medium border transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed";
+    const trueText = trueDescription?.trim() || null;
+    const falseText = falseDescription?.trim() || null;
+    // Only widen the buttons when there is a rubric to show. Evaluators
+    // without descriptions keep the original compact pair.
+    const described = !!(trueText || falseText);
+    const baseBtn = described
+      ? `${DESCRIBED_OPTION_BTN} text-sm font-medium`
+      : "h-9 px-4 rounded-md text-sm font-medium border transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed";
     return (
-      <div className="flex items-center gap-2">
+      <div
+        className={
+          described
+            ? "flex items-stretch gap-2 flex-wrap"
+            : "flex items-center gap-2"
+        }
+      >
         <button
           type="button"
           disabled={disabled}
+          aria-pressed={value === true}
           onClick={() => onChange(true)}
           className={`${baseBtn} ${
             value === true
-              ? "border-green-200 bg-green-100 text-green-700 dark:border-green-500/30 dark:bg-green-500/20 dark:text-green-400"
-              : "border-border bg-background hover:bg-muted/50"
+              ? "border-green-600 bg-green-600 text-white"
+              : "border-border bg-background text-foreground hover:bg-muted/50"
           }`}
         >
           {trueLabel?.trim() || DEFAULT_BINARY_TRUE_LABEL}
+          {trueText && (
+            <OptionDescription
+              text={trueText}
+              active={value === true}
+              activeClass="text-white/80"
+            />
+          )}
         </button>
         <button
           type="button"
           disabled={disabled}
+          aria-pressed={value === false}
           onClick={() => onChange(false)}
           className={`${baseBtn} ${
             value === false
-              ? "border-red-200 bg-red-100 text-red-700 dark:border-red-500/30 dark:bg-red-500/20 dark:text-red-400"
-              : "border-border bg-background hover:bg-muted/50"
+              ? "border-red-600 bg-red-600 text-white"
+              : "border-border bg-background text-foreground hover:bg-muted/50"
           }`}
         >
           {falseLabel?.trim() || DEFAULT_BINARY_FALSE_LABEL}
+          {falseText && (
+            <OptionDescription
+              text={falseText}
+              active={value === false}
+              activeClass="text-white/80"
+            />
+          )}
         </button>
       </div>
     );
@@ -433,42 +550,80 @@ function WriteControls({
     (_, i) => scaleMin + i,
   );
   const hasLabels = !!ratingScale?.some((e) => e.name?.trim());
+  // Any level carrying a rubric switches the whole row to the wider,
+  // left-aligned layout so every option lines up.
+  const described = !!ratingScale?.some((e) => e.description?.trim());
   return (
     <div className="flex items-stretch gap-1.5 flex-wrap">
       {options.map((n) => {
         const active = value === n;
-        const label =
-          ratingScale?.find((e) => e.value === n)?.name?.trim() || null;
+        const entry = ratingScale?.find((e) => e.value === n);
+        const label = entry?.name?.trim() || null;
+        const text = entry?.description?.trim() || null;
         return (
           <button
             key={n}
             type="button"
             disabled={disabled}
+            aria-pressed={active}
             onClick={() => onChange(n)}
             className={`${
-              hasLabels
-                ? "min-w-[3.25rem] px-2.5 h-auto py-1.5 flex flex-col items-center gap-0.5"
-                : "w-9 h-9"
-            } rounded-md border text-sm font-medium transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
+              described
+                ? DESCRIBED_OPTION_BTN
+                : hasLabels
+                  ? "min-w-[3.25rem] px-2.5 h-auto py-1.5 flex flex-col items-center gap-0.5 rounded-md border transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                  : "w-9 h-9 rounded-md border transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+            } text-sm font-medium ${
               active
                 ? "border-foreground bg-foreground text-background"
                 : "border-border bg-background hover:bg-muted/50"
             }`}
           >
-            <span>{n}</span>
-            {hasLabels && (
-              <span
-                className={`text-[10px] font-normal leading-tight ${
-                  active ? "text-background/80" : "text-muted-foreground"
-                }`}
-              >
-                {label ?? ""}
-              </span>
+            {described ? (
+              <span>{label ? `${n} · ${label}` : n}</span>
+            ) : (
+              <span>{n}</span>
             )}
+            {described
+              ? text && (
+                  <OptionDescription
+                    text={text}
+                    active={active}
+                    activeClass="text-background/80"
+                  />
+                )
+              : hasLabels && (
+                  <span
+                    className={`text-[10px] font-normal leading-tight ${
+                      active ? "text-background/80" : "text-muted-foreground"
+                    }`}
+                  >
+                    {label ?? ""}
+                  </span>
+                )}
           </button>
         );
       })}
     </div>
+  );
+}
+
+// The rubric for the verdict a read-mode card is displaying, if the
+// evaluator authored one for that option.
+function readVerdictDescription(p: ReadProps): string | null {
+  if (p.outputType === "binary") {
+    if (p.match === true) return p.trueDescription?.trim() || null;
+    if (p.match === false) return p.falseDescription?.trim() || null;
+    return null;
+  }
+  if (typeof p.score !== "number") return null;
+  // The pill prefers the caller's pre-resolved `ratingLabel` (the backend's
+  // recorded value_name) over the local level name, but the rubric still
+  // comes from the local scale: the recorded label renames the level, it
+  // does not disqualify its description. Same resolution ItemDetailDialog
+  // uses when it overrides a scale entry's name with the recorded one.
+  return (
+    p.ratingScale?.find((e) => e.value === p.score)?.description?.trim() || null
   );
 }
 
@@ -494,15 +649,19 @@ function WriteReasoning({
   value,
   onChange,
   disabled,
+  required,
+  missing,
 }: {
   value: string;
   onChange: (s: string) => void;
   disabled?: boolean;
+  required?: boolean;
+  missing?: boolean;
 }) {
   return (
     <div className="space-y-1.5">
       <div className="text-xs font-medium text-muted-foreground">
-        Reasoning {disabled ? "" : "(optional)"}
+        Reasoning{disabled || required ? "" : " (optional)"}
       </div>
       <textarea
         value={value}
@@ -510,8 +669,15 @@ function WriteReasoning({
         disabled={disabled}
         placeholder={disabled ? "" : "Add your reasoning"}
         rows={2}
-        className="w-full text-sm rounded-md border border-border bg-background px-3 py-2 resize-y focus:outline-none focus:ring-2 focus:ring-foreground/20 disabled:opacity-60"
+        className={`w-full text-sm rounded-md border bg-background px-3 py-2 resize-y focus:outline-none focus:ring-2 focus:ring-foreground/20 disabled:opacity-60 ${
+          missing ? "border-red-500" : "border-border"
+        }`}
       />
+      {missing && (
+        <p className="text-xs text-red-500">
+          Add your reasoning for this score
+        </p>
+      )}
     </div>
   );
 }
@@ -554,7 +720,16 @@ export function ReasoningToggleButton({
       aria-expanded={open}
       className={`inline-flex items-center gap-1.5 max-w-[min(100%,14rem)] rounded-md border px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer shrink-0 ${toneClass}`}
     >
-      <span className="truncate">{label}</span>
+      {/* Both labels occupy the same grid cell, so the button keeps the
+          width of the longer one ("Hide reasoning") in both states. Without
+          this the button grows on open and pushes the card header's name and
+          version pill onto separate lines. */}
+      <span className="grid min-w-0">
+        <span className="col-start-1 row-start-1 invisible" aria-hidden>
+          {open ? labels.closed : labels.open}
+        </span>
+        <span className="col-start-1 row-start-1 truncate">{label}</span>
+      </span>
       <ChevronDownIcon
         className={`w-3.5 h-3.5 shrink-0 transition-transform duration-200 ${
           open ? "rotate-180" : ""

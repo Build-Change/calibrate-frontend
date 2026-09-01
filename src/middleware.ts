@@ -1,5 +1,8 @@
 import { auth } from "@/auth";
 import { NextResponse } from "next/server";
+import { CALLBACK_PARAM, safeCallbackUrl } from "@/lib/postLoginRedirect";
+import { isPublicPath, orgFromPath } from "@/lib/routes";
+import { OPENING_PATH } from "@/lib/opening";
 
 // Set MAINTENANCE_MODE=true in .env.local to show maintenance page at /
 const MAINTENANCE_MODE = process.env.MAINTENANCE_MODE === "true";
@@ -28,11 +31,18 @@ export default auth((req) => {
   const isDocsRoute = req.nextUrl.pathname.startsWith("/docs");
   const isTermsPage = req.nextUrl.pathname === "/terms";
   const isPrivacyPage = req.nextUrl.pathname === "/privacy";
+  const isChangelogPage = req.nextUrl.pathname === "/changelog";
+  const isLearnPage = req.nextUrl.pathname === "/learn";
+  const isBlogRoute = req.nextUrl.pathname.startsWith("/blog");
+  // Without this the crawler asks for the sitemap and is handed the login page.
+  const isCrawlerFile =
+    req.nextUrl.pathname === "/robots.txt" ||
+    req.nextUrl.pathname === "/sitemap.xml";
   const isPublicShareRoute = req.nextUrl.pathname.startsWith("/public/");
   const isAnnotateJobRoute = req.nextUrl.pathname.startsWith("/annotate-job/");
 
-  // Allow public pages: landing page, auth API, debug, docs, terms, privacy, public share links, annotate-job links
-  if (isHomePage || isAuthRoute || isDebugRoute || isDocsRoute || isTermsPage || isPrivacyPage || isPublicShareRoute || isAnnotateJobRoute) {
+  // Allow public pages: landing page, auth API, debug, docs, terms, privacy, changelog, learn, blog, robots.txt and sitemap.xml, public share links, annotate-job links
+  if (isHomePage || isAuthRoute || isDebugRoute || isDocsRoute || isTermsPage || isPrivacyPage || isChangelogPage || isLearnPage || isBlogRoute || isCrawlerFile || isPublicShareRoute || isAnnotateJobRoute) {
     return NextResponse.next();
   }
 
@@ -45,14 +55,34 @@ export default auth((req) => {
   const isSignupPage = req.nextUrl.pathname === "/signup";
   const isAuthPage = isLoginPage || isSignupPage;
 
-  // Redirect logged-in users away from login/signup pages
+  // Redirect logged-in users away from login/signup pages, to the page they asked for
   if (isAuthPage && isLoggedIn) {
-    return NextResponse.redirect(new URL("/agents", req.url));
+    const wanted = safeCallbackUrl(req.nextUrl.searchParams.get(CALLBACK_PARAM));
+    return NextResponse.redirect(new URL(wanted, req.url));
   }
 
-  // Redirect unauthenticated users to login page (except for auth pages)
+  // Redirect unauthenticated users to login page (except for auth pages),
+  // remembering the page they asked for so a shared link survives signing in
   if (!isAuthPage && !isLoggedIn) {
-    return NextResponse.redirect(new URL("/login", req.url));
+    const loginUrl = new URL("/login", req.url);
+    loginUrl.searchParams.set(
+      CALLBACK_PARAM,
+      req.nextUrl.pathname + req.nextUrl.search
+    );
+    return NextResponse.redirect(loginUrl);
+  }
+
+  // An address that does not name a workspace: a link made before workspaces
+  // were part of the address, or the page someone lands on after signing in.
+  // Show the opening page in its place, which works out the workspace and puts
+  // it in the address. This is a swap, not a jump, so the address the person
+  // typed stays on screen until the real one replaces it.
+  if (
+    !isPublicPath(req.nextUrl.pathname) &&
+    req.nextUrl.pathname !== OPENING_PATH &&
+    !orgFromPath(req.nextUrl.pathname)
+  ) {
+    return NextResponse.rewrite(new URL(OPENING_PATH, req.url));
   }
 
   return NextResponse.next();

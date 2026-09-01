@@ -1,6 +1,11 @@
 import { signOut } from "next-auth/react";
 import { toast } from "sonner";
 import {
+  abortRun,
+  abortRunOrNotify,
+  deleteRun,
+  deleteRunOrNotify,
+  renameRun,
   startTestRun,
   startTestRunOrNotify,
   fetchTestRun,
@@ -20,6 +25,13 @@ jest.mock("../reportError", () => ({
   reportError: jest.fn(),
 }));
 
+// The workspace limit on how many tests one run may cover. Relative specifier:
+// jest.mock() does not resolve the "@/" alias.
+const getMaxRowsPerEval = jest.fn(async () => 20);
+jest.mock("../../hooks/useMaxRowsPerEval", () => ({
+  getMaxRowsPerEval: (...args: unknown[]) => getMaxRowsPerEval(...args),
+}));
+
 const BACKEND_URL = "http://backend.test";
 const TOKEN = "test-token";
 
@@ -34,6 +46,7 @@ describe("testRunApi", () => {
 
   afterEach(() => {
     jest.clearAllMocks();
+    getMaxRowsPerEval.mockResolvedValue(20);
     localStorage.clear();
   });
 
@@ -115,6 +128,47 @@ describe("testRunApi", () => {
       expect(toast.error).not.toHaveBeenCalled();
     });
 
+    it("blocks a run of more tests than the workspace allows", async () => {
+      getMaxRowsPerEval.mockResolvedValue(2);
+
+      await expect(
+        startTestRunOrNotify(BACKEND_URL, TOKEN, "agent-1", [
+          "t-1",
+          "t-2",
+          "t-3",
+        ]),
+      ).resolves.toBeNull();
+      expect(global.fetch).not.toHaveBeenCalled();
+      // The limit toast carries the contact link, so it is not the plain one.
+      expect(toast.error).toHaveBeenCalledTimes(1);
+      expect(toast.error).not.toHaveBeenCalledWith(
+        "Could not start the test run. Please try again.",
+      );
+    });
+
+    it("counts the tests the caller names when the run covers every linked test", async () => {
+      getMaxRowsPerEval.mockResolvedValue(2);
+
+      // testUuids is null (run everything linked), so the size comes from the
+      // count the caller passes.
+      await expect(
+        startTestRunOrNotify(BACKEND_URL, TOKEN, "agent-1", null, 5),
+      ).resolves.toBeNull();
+      expect(global.fetch).not.toHaveBeenCalled();
+    });
+
+    it("starts a run that is exactly on the limit", async () => {
+      getMaxRowsPerEval.mockResolvedValue(2);
+      (global.fetch as jest.Mock).mockResolvedValue(
+        jsonResponse({ task_id: "task-10" }),
+      );
+
+      await expect(
+        startTestRunOrNotify(BACKEND_URL, TOKEN, "agent-1", null, 2),
+      ).resolves.toBe("task-10");
+      expect(toast.error).not.toHaveBeenCalled();
+    });
+
     it("shows an error toast and returns null on any other failure", async () => {
       (global.fetch as jest.Mock).mockResolvedValue(
         jsonResponse({}, false, 500),
@@ -167,6 +221,203 @@ describe("testRunApi", () => {
       await expect(
         fetchTestRun(BACKEND_URL, TOKEN, "task-1"),
       ).rejects.not.toBeInstanceOf(UnauthorizedError);
+    });
+  });
+
+  describe("renameRun", () => {
+    it("sends the trimmed name and returns the name as it now reads", async () => {
+      (global.fetch as jest.Mock).mockResolvedValue(
+        jsonResponse({ task_id: "task-1", name: "Regression before v2" }),
+      );
+
+      const name = await renameRun(
+        BACKEND_URL,
+        TOKEN,
+        "task-1",
+        "  Regression before v2  ",
+      );
+
+      expect(name).toBe("Regression before v2");
+      const [url, init] = (global.fetch as jest.Mock).mock.calls[0];
+      expect(url).toBe(`${BACKEND_URL}/agent-tests/run/task-1/name`);
+      expect(init.method).toBe("PATCH");
+      expect(JSON.parse(init.body)).toEqual({ name: "Regression before v2" });
+    });
+
+    it("sends null for an empty name and returns the automatic one", async () => {
+      (global.fetch as jest.Mock).mockResolvedValue(
+        jsonResponse({ task_id: "task-1", name: "Run 3" }),
+      );
+
+      const name = await renameRun(BACKEND_URL, TOKEN, "task-1", "   ");
+
+      expect(name).toBe("Run 3");
+      const [, init] = (global.fetch as jest.Mock).mock.calls[0];
+      expect(JSON.parse(init.body)).toEqual({ name: null });
+    });
+
+    it("throws UnauthorizedError on a 401", async () => {
+      (global.fetch as jest.Mock).mockResolvedValue(
+        jsonResponse({}, false, 401),
+      );
+
+      await expect(
+        renameRun(BACKEND_URL, TOKEN, "task-1", "New name"),
+      ).rejects.toBeInstanceOf(UnauthorizedError);
+    });
+
+    it("throws when the run is not found", async () => {
+      (global.fetch as jest.Mock).mockResolvedValue(
+        jsonResponse({}, false, 404),
+      );
+
+      await expect(
+        renameRun(BACKEND_URL, TOKEN, "task-1", "New name"),
+      ).rejects.toThrow("Failed to rename the run");
+    });
+  });
+
+  describe("abortRun", () => {
+    it("posts to the one abort route, for a run and a comparison alike", async () => {
+      (global.fetch as jest.Mock).mockResolvedValue(
+        jsonResponse({ task_id: "task-1", status: "done", aborted: true }),
+      );
+
+      await abortRun(BACKEND_URL, TOKEN, "task-1");
+
+      const [url, init] = (global.fetch as jest.Mock).mock.calls[0];
+      expect(url).toBe(`${BACKEND_URL}/agent-tests/run/task-1/abort`);
+      expect(init.method).toBe("POST");
+      expect(init.headers.Authorization).toBe(`Bearer ${TOKEN}`);
+    });
+
+    it("throws UnauthorizedError on a 401", async () => {
+      (global.fetch as jest.Mock).mockResolvedValue(
+        jsonResponse({}, false, 401),
+      );
+      await expect(
+        abortRun(BACKEND_URL, TOKEN, "task-1"),
+      ).rejects.toBeInstanceOf(UnauthorizedError);
+    });
+
+    it("throws a plain Error when the run has already ended", async () => {
+      // The backend answers 400 with "Can only stop a run that is queued or
+      // in progress".
+      (global.fetch as jest.Mock).mockResolvedValue(
+        jsonResponse({ detail: "Can only stop a run that is queued or in progress" }, false, 400),
+      );
+      await expect(abortRun(BACKEND_URL, TOKEN, "task-1")).rejects.toThrow(
+        "Failed to stop the run",
+      );
+    });
+  });
+
+  describe("abortRunOrNotify", () => {
+    it("says the run was stopped", async () => {
+      (global.fetch as jest.Mock).mockResolvedValue(
+        jsonResponse({ task_id: "task-1", status: "done", aborted: true }),
+      );
+
+      await expect(
+        abortRunOrNotify(BACKEND_URL, TOKEN, "task-1"),
+      ).resolves.toBe(true);
+      expect(toast.error).not.toHaveBeenCalled();
+    });
+
+    it("signs the user out on a 401 and says it did not stop", async () => {
+      (global.fetch as jest.Mock).mockResolvedValue(
+        jsonResponse({}, false, 401),
+      );
+
+      await expect(
+        abortRunOrNotify(BACKEND_URL, TOKEN, "task-1"),
+      ).resolves.toBe(false);
+      expect(signOut).toHaveBeenCalledWith({ callbackUrl: "/login" });
+      expect(toast.error).not.toHaveBeenCalled();
+    });
+
+    it("shows one message on any other failure", async () => {
+      (global.fetch as jest.Mock).mockResolvedValue(
+        jsonResponse({}, false, 500),
+      );
+
+      await expect(
+        abortRunOrNotify(BACKEND_URL, TOKEN, "task-1"),
+      ).resolves.toBe(false);
+      expect(signOut).not.toHaveBeenCalled();
+      expect(toast.error).toHaveBeenCalledWith(
+        "Could not stop the run. Please try again.",
+      );
+    });
+  });
+
+  describe("deleteRun", () => {
+    it("deletes through the one job route, for a run and a comparison alike", async () => {
+      (global.fetch as jest.Mock).mockResolvedValue(
+        jsonResponse({ message: "Agent test job deleted successfully" }),
+      );
+
+      await deleteRun(BACKEND_URL, TOKEN, "task-1");
+
+      const [url, init] = (global.fetch as jest.Mock).mock.calls[0];
+      expect(url).toBe(`${BACKEND_URL}/agent-tests/job/task-1`);
+      expect(init.method).toBe("DELETE");
+      expect(init.headers.Authorization).toBe(`Bearer ${TOKEN}`);
+    });
+
+    it("throws UnauthorizedError on a 401", async () => {
+      (global.fetch as jest.Mock).mockResolvedValue(
+        jsonResponse({}, false, 401),
+      );
+      await expect(
+        deleteRun(BACKEND_URL, TOKEN, "task-1"),
+      ).rejects.toBeInstanceOf(UnauthorizedError);
+    });
+
+    it("throws a plain Error when the run is already gone", async () => {
+      (global.fetch as jest.Mock).mockResolvedValue(
+        jsonResponse({ detail: "Job not found" }, false, 404),
+      );
+      await expect(deleteRun(BACKEND_URL, TOKEN, "task-1")).rejects.toThrow(
+        "Failed to delete the run",
+      );
+    });
+  });
+
+  describe("deleteRunOrNotify", () => {
+    it("says the run was deleted", async () => {
+      (global.fetch as jest.Mock).mockResolvedValue(jsonResponse({}));
+
+      await expect(
+        deleteRunOrNotify(BACKEND_URL, TOKEN, "task-1"),
+      ).resolves.toBe(true);
+      expect(toast.error).not.toHaveBeenCalled();
+    });
+
+    it("signs the user out on a 401 and says it did not delete", async () => {
+      (global.fetch as jest.Mock).mockResolvedValue(
+        jsonResponse({}, false, 401),
+      );
+
+      await expect(
+        deleteRunOrNotify(BACKEND_URL, TOKEN, "task-1"),
+      ).resolves.toBe(false);
+      expect(signOut).toHaveBeenCalledWith({ callbackUrl: "/login" });
+      expect(toast.error).not.toHaveBeenCalled();
+    });
+
+    it("shows one message on any other failure", async () => {
+      (global.fetch as jest.Mock).mockResolvedValue(
+        jsonResponse({}, false, 500),
+      );
+
+      await expect(
+        deleteRunOrNotify(BACKEND_URL, TOKEN, "task-1"),
+      ).resolves.toBe(false);
+      expect(signOut).not.toHaveBeenCalled();
+      expect(toast.error).toHaveBeenCalledWith(
+        "Could not delete the evaluation. Please try again.",
+      );
     });
   });
 

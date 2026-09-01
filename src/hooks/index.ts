@@ -1,6 +1,9 @@
 export { useCrudResource, useFetchResource } from "./useCrudResource";
 export { useAccessToken, useAuth } from "./useAccessToken";
-export { useOpenRouterModels, findModelInProviders } from "./useOpenRouterModels";
+export {
+  useOpenRouterModels,
+  findModelInProviders,
+} from "./useOpenRouterModels";
 export { useEnabledProviders, isProviderEnabled } from "./useEnabledProviders";
 export { useDatasetManagement } from "./useDatasetManagement";
 export { useBulkDeletion } from "./useBulkDeletion";
@@ -8,10 +11,24 @@ export { useJobDeletion } from "./useJobDeletion";
 export { useAgentDeletion } from "./useAgentDeletion";
 export { useVerifyConnection } from "./useVerifyConnection";
 export type { VerifyConnectionResult } from "./useVerifyConnection";
-export { useMaxRowsPerEval } from "./useMaxRowsPerEval";
+export { useMaxRowsPerEval, getMaxRowsPerEval } from "./useMaxRowsPerEval";
+export { useTraces } from "./useTraces";
+export { useTraceLabels } from "./useTraceLabels";
+export { useAgentTests } from "./useAgentTests";
+export {
+  useAgentRuns,
+  type AgentRun,
+  type RunResultFilter,
+  type RunTypeFilter,
+} from "./useAgentRuns";
+export { useAgentHasRuns } from "./useAgentHasRuns";
+export { usePageSize, PAGE_SIZE_OPTIONS } from "./usePageSize";
+export { useTraceDeletion } from "./useTraceDeletion";
 export { useDialogUrlParam } from "./useDialogUrlParam";
+export { useAgentLlmEvaluators } from "./useAgentLlmEvaluators";
+export type { UseAgentLlmEvaluatorsResult } from "./useAgentLlmEvaluators";
 export { usePageErrorState } from "./usePageErrorState";
-export type { PageErrorCode } from "./usePageErrorState";
+export type { PageErrorCode, PageErrorState } from "./usePageErrorState";
 export {
   useOrganizations,
   useActiveOrgUuid,
@@ -20,3 +37,7 @@ export {
   clearOrgsCache,
   seedOrgsCache,
 } from "./useOrganizations";
+export { useItemPager } from "./useItemPager";
+export { useDialogNavKeys } from "./useDialogNavKeys";
+export { useResizableWidth } from "./useResizableWidth";
+export { useUnsavedChangesPrompt } from "./useUnsavedChangesPrompt";

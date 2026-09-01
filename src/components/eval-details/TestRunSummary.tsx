@@ -1,6 +1,9 @@
-import React from "react";
-import Link from "next/link";
+import React, { useState } from "react";
 import { Tooltip } from "@/components/Tooltip";
+import { RunNote } from "./RunNote";
+import { stoppedRunSentence } from "@/lib/testTypes";
+import { RESULT_TAB_LABELS } from "@/components/ui";
+import { EvaluatorPreviewModal } from "@/components/evaluators/EvaluatorPreviewModal";
 import {
   formatLatencyMs,
   formatCostUsd,
@@ -21,8 +24,24 @@ import {
 type TestRunSummaryProps = {
   /** Tests that passed evaluation. */
   passed: number;
-  /** Total tests scored (excludes errored tests; the pass-rate denominator). */
+  /** Total tests scored (excludes tests that produced no answer; the
+   * pass-rate denominator). */
   total: number;
+  /** How many tests produced no answer. Above zero, a note says the pass rate
+   * does not cover them. */
+  unanswered?: number;
+  /** True when the run gave up before it started every test. */
+  stoppedEarly?: boolean;
+  /** True when someone stopped the run before it finished. */
+  stopped?: boolean;
+  /** How many tests the run set out to do. On a stopped run it is what the
+   * tests that did run are counted against. */
+  runTotalTests?: number | null;
+  /** Opens the tab listing every test, so the ones that could not be run can
+   * be read. Without it the note names the tab but does not link to it. */
+  onReviewUnanswered?: () => void;
+  /** What that tab is called here: the run window says Results, the shared
+   * page says Outputs. */
   /** Aggregate per-test latency block (`{p50,p95,p99,count}`; legacy runs
    * carry `{mean,min,max,count}`). Null for eval-only runs or before metrics
    * land. */
@@ -36,6 +55,11 @@ type TestRunSummaryProps = {
    * total, a dedicated "Tool calls" pass-rate card is shown alongside the
    * overall pass rate so tool-call results aren't hidden inside the total. */
   toolCall?: { passed: number; total: number };
+  /** The Tool call correctness evaluator in this run, when it has one. Its
+   * card already reports the tool-call pass rate, so the dedicated "Tool
+   * calls" card is dropped rather than showing the same number twice. Older
+   * runs have no such evaluator and keep the card. */
+  toolCallEvaluatorUuid?: string | null;
   /** Per-evaluator aggregates (same shape benchmark uses), single model. */
   evaluatorSummary?: BenchmarkEvaluatorSummaryEntry[] | null;
   /** Disable evaluator detail links for public share pages. */
@@ -179,13 +203,26 @@ function evaluatorCardContent(entry: BenchmarkEvaluatorSummaryEntry): {
 export function TestRunSummary({
   passed,
   total,
+  unanswered = 0,
+  stoppedEarly = false,
+  stopped = false,
+  runTotalTests = null,
+  onReviewUnanswered,
   latency,
   cost,
   tokens,
   toolCall,
+  toolCallEvaluatorUuid = null,
   evaluatorSummary,
   enableEvaluatorLinks = true,
 }: TestRunSummaryProps) {
+  // The evaluator whose prompt is on show, opened from a metric card's name.
+  // Null until a card is clicked.
+  const [previewEvaluator, setPreviewEvaluator] = useState<{
+    uuid: string;
+    name: string;
+  } | null>(null);
+
   const rate = total > 0 ? (passed / total) * 100 : null;
   const toolCallRate =
     toolCall && toolCall.total > 0
@@ -193,6 +230,9 @@ export function TestRunSummary({
       : null;
 
   const evaluators = evaluatorSummary ?? [];
+  const toolCallEvaluatorCharted =
+    !!toolCallEvaluatorUuid &&
+    evaluators.some((e) => e.evaluator_uuid === toolCallEvaluatorUuid);
 
   // Caption under each aggregate card. Latency shows its p95/p99 tail (or the
   // legacy min–max range for historical runs); cost/tokens show their min–max
@@ -208,29 +248,52 @@ export function TestRunSummary({
       ? `${formatTokens(tokens.min)} – ${formatTokens(tokens.max)}`
       : undefined;
 
+  // How many tests ran covers the ones that were scored plus the ones that
+  // were tried and gave no answer; the rest were never started. The wording
+  // itself is shared with the model comparison's leaderboard.
+  const stoppedSentence = stoppedRunSentence(total + unanswered, runTotalTests);
+
   return (
     <div className="p-4 md:p-6 space-y-6 overflow-y-auto h-full">
       <div>
-        <div
-          className={`grid grid-cols-2 gap-4 ${
-            toolCallRate !== null ? "md:grid-cols-5" : "md:grid-cols-4"
-          }`}
-        >
+        {(unanswered > 0 || stoppedEarly || stopped) && (
+          <div className="mb-4">
+            <RunNote>
+              {unanswered > 0 &&
+                (total === 0
+                  ? "None of the tests could be run. "
+                  : `${unanswered} of ${unanswered + total} tests could not be run and were ignored for calculating the metrics. `)}
+              {stopped && `${stoppedSentence}${unanswered > 0 ? ". " : ""}`}
+              {stoppedEarly &&
+                !stopped &&
+                "The run stopped before it started every test. "}
+              {unanswered > 0 && (
+                <>
+                  Review the tests that could not be run in the{" "}
+                  {onReviewUnanswered ? (
+                    <button
+                      type="button"
+                      onClick={onReviewUnanswered}
+                      className="font-medium text-amber-700 hover:text-amber-800 dark:text-amber-400 dark:hover:text-amber-300 cursor-pointer"
+                    >
+                      {RESULT_TAB_LABELS.outputs} tab
+                    </button>
+                  ) : (
+                    <span className="font-medium">{RESULT_TAB_LABELS.outputs} tab</span>
+                  )}
+                  .
+                </>
+              )}
+            </RunNote>
+          </div>
+        )}
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
           <MetricCard
             label="Pass rate"
             value={formatPercent(rate)}
             subtitle={`${passed}/${total}`}
             progress={rate ?? undefined}
           />
-          {toolCallRate !== null && toolCall && (
-            <MetricCard
-              label="Tool calls"
-              value={formatPercent(toolCallRate)}
-              subtitle={`${toolCall.passed}/${toolCall.total}`}
-              progress={toolCallRate}
-              info="Pass rate across tool-call tests only"
-            />
-          )}
           <MetricCard
             label={METRIC_LABELS.latency}
             value={formatLatencyMs(latencyP50(latency))}
@@ -252,12 +315,25 @@ export function TestRunSummary({
         </div>
       </div>
 
-      {evaluators.length > 0 && (
+      {(evaluators.length > 0 ||
+        (toolCallRate !== null && !toolCallEvaluatorCharted)) && (
         <div>
           <h2 className="text-base md:text-lg font-semibold mb-3">
             Evaluators
           </h2>
           <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
+            {/* Tool-call tests are judged by the expected tool calls on the
+                test itself, not by an evaluator, so their pass rate sits
+                beside the evaluator cards rather than in the run totals. */}
+            {toolCallRate !== null && toolCall && !toolCallEvaluatorCharted && (
+              <MetricCard
+                label="Tool calls"
+                value={formatPercent(toolCallRate)}
+                subtitle={`${toolCall.passed}/${toolCall.total}`}
+                progress={toolCallRate}
+                info="Pass rate across tool-call tests only"
+              />
+            )}
             {evaluators.map((entry) => {
               const { label, value, subtitle, progress } =
                 evaluatorCardContent(entry);
@@ -280,14 +356,18 @@ export function TestRunSummary({
                 </>
               );
               if (uuid && enableEvaluatorLinks) {
+                const evaluatorName = entry.name ?? entry.metric_key;
                 return (
-                  <Link
+                  <button
                     key={entry.metric_key}
-                    href={`/evaluators/${uuid}`}
-                    className="group block border border-border rounded-xl p-4 bg-muted/10 hover:border-foreground/40 hover:bg-muted/30 transition-colors cursor-pointer"
+                    type="button"
+                    onClick={() =>
+                      setPreviewEvaluator({ uuid, name: evaluatorName })
+                    }
+                    className="group block w-full text-left border border-border rounded-xl p-4 bg-muted/10 hover:border-foreground/40 hover:bg-muted/30 transition-colors cursor-pointer"
                   >
                     {cardInner}
-                  </Link>
+                  </button>
                 );
               }
               return (
@@ -302,6 +382,12 @@ export function TestRunSummary({
           </div>
         </div>
       )}
+
+      <EvaluatorPreviewModal
+        evaluatorUuid={previewEvaluator?.uuid ?? null}
+        evaluatorName={previewEvaluator?.name}
+        onClose={() => setPreviewEvaluator(null)}
+      />
     </div>
   );
 }

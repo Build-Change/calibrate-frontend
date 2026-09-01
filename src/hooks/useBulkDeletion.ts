@@ -15,14 +15,22 @@ type DeleteRequest = {
 type UseBulkDeletionArgs<T extends { uuid: string }> = {
   /** The currently visible (sorted/filtered) items — drives "select all". */
   items: T[];
-  /** Prune the given uuids from the caller's list after a successful delete. */
-  onDeleted: (uuids: string[]) => void;
+  /** Prune the given uuids from the caller's list after a successful delete.
+   *  Awaited, so a caller that re-reads the list from the backend keeps the
+   *  confirmation on screen until the rows are actually gone. */
+  onDeleted: (uuids: string[]) => void | Promise<void>;
   /** Backend JWT used for the delete requests. */
   accessToken: string | null;
   /** Accessible label for a row's selection checkbox. */
   selectLabel: string;
   /** Whether an item can be bulk-deleted. Defaults to every item eligible. */
   isEligible?: (item: T) => boolean;
+  /** Set for a list that loads one page at a time from the backend, so a tick
+   *  survives the reader moving to another page. The caller must then clear
+   *  the selection itself whenever the list is narrowed (a search, a filter),
+   *  since a tick can no longer be seen on screen. Off by default: a list that
+   *  holds every row already shows everything a tick can reach. */
+  keepSelectionAcrossPages?: boolean;
   /** Tooltip for an ineligible item's disabled checkbox. */
   ineligibleTooltip?: (item: T) => string;
   /** Builds the bulk-delete request from the selected uuids. */
@@ -51,6 +59,7 @@ export function useBulkDeletion<T extends { uuid: string }>({
   accessToken,
   selectLabel,
   isEligible = () => true,
+  keepSelectionAcrossPages = false,
   ineligibleTooltip,
   buildBulkRequest,
   buildSingleRequest,
@@ -73,6 +82,7 @@ export function useBulkDeletion<T extends { uuid: string }>({
   // visible eligible set actually changes, not on every render.
   const eligibleKey = eligibleItems.map((i) => i.uuid).join(",");
   useEffect(() => {
+    if (keepSelectionAcrossPages) return;
     const visible = new Set(eligibleItems.map((i) => i.uuid));
     setSelectedUuids((prev) => {
       let changed = false;
@@ -84,7 +94,7 @@ export function useBulkDeletion<T extends { uuid: string }>({
       return changed ? next : prev;
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [eligibleKey]);
+  }, [eligibleKey, keepSelectionAcrossPages]);
 
   const toggleSelection = (uuid: string) => {
     const item = items.find((i) => i.uuid === uuid);
@@ -113,16 +123,28 @@ export function useBulkDeletion<T extends { uuid: string }>({
     };
   };
 
+  // Everything on show is ticked. Counted item by item rather than by size,
+  // because a list that pages can hold ticks from pages that are not on show.
   const allSelected =
-    hasSelectableItems && selectedUuids.size === eligibleItems.length;
+    hasSelectableItems &&
+    eligibleItems.every((item) => selectedUuids.has(item.uuid));
 
   const toggleSelectAll = () => {
-    if (selectedUuids.size === eligibleItems.length) {
-      setSelectedUuids(new Set());
-    } else {
-      setSelectedUuids(new Set(eligibleItems.map((i) => i.uuid)));
-    }
+    setSelectedUuids((prev) => {
+      const next = new Set(prev);
+      const onShow = eligibleItems.map((i) => i.uuid);
+      if (onShow.every((uuid) => next.has(uuid))) {
+        onShow.forEach((uuid) => next.delete(uuid));
+      } else {
+        onShow.forEach((uuid) => next.add(uuid));
+      }
+      return next;
+    });
   };
+
+  /** Clear the selection without deleting — for a non-delete bulk action (e.g.
+   *  convert-to-tests) that consumed the selection successfully. */
+  const clearSelection = () => setSelectedUuids(new Set());
 
   const openDeleteDialog = (item: T) => {
     setDeleteError(null);
@@ -201,7 +223,7 @@ export function useBulkDeletion<T extends { uuid: string }>({
         throw new Error("Failed to delete");
       }
 
-      onDeleted(uuidsToDelete);
+      await onDeleted(uuidsToDelete);
       setSelectedUuids(new Set());
       setDeleteDialogOpen(false);
       setItemToDelete(null);
@@ -220,6 +242,7 @@ export function useBulkDeletion<T extends { uuid: string }>({
     hasSelectableItems,
     checkboxProps,
     toggleSelectAll,
+    clearSelection,
     deleteDialogOpen,
     itemToDelete,
     itemsToDeleteBulk,

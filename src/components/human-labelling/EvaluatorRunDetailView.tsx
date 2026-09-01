@@ -8,15 +8,44 @@
  * data-agnostic — caller fetches the job & task and passes them in.
  */
 
-import React, { useMemo, useState } from "react";
-import Link from "next/link";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { EvaluatorVerdictCard } from "@/components/EvaluatorVerdictCard";
-import { getBinaryLabel, toRatingScale } from "@/lib/binaryLabels";
+import { EvaluatorPreviewModal } from "@/components/evaluators/EvaluatorPreviewModal";
+import {
+  binaryScaleFor,
+  getBinaryDescription,
+  getBinaryLabel,
+  toRatingScale,
+} from "@/lib/binaryLabels";
 import {
   AgreementStatCard,
   agreementColor,
+  type EvaluatorResultStat,
 } from "@/components/human-labelling/AgreementStatCard";
-import { ItemPane, type Item } from "@/components/human-labelling/AnnotationJobView";
+import { summariseValues } from "@/lib/evaluatorResultStat";
+import {
+  isSkippedRunResult,
+  toolCallNotEvaluatedMessage,
+} from "@/lib/labellingItem";
+import {
+  ItemPane,
+  itemPaneHasOwnPadding,
+  type Item,
+} from "@/components/human-labelling/AnnotationJobView";
+import {
+  ItemValueFilter,
+  matchesAllValueFilters,
+  usableValueFilters,
+  valueFilterEvaluators,
+} from "@/components/human-labelling/ItemValueFilter";
+import {
+  DISAGREEMENTS_PARAM,
+  readUrlParam,
+  useUrlValueFilters,
+  writeUrlParam,
+} from "@/components/human-labelling/valueFilterUrl";
+import { ExpectedToolCalls } from "@/components/human-labelling/item-panes/ExpectedToolCalls";
+import type { ReviewItem } from "./SendForReviewFlow";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -28,7 +57,13 @@ export type EvaluatorRunRow = {
   item_id: string;
   evaluator_id: string;
   evaluator_version_id: string;
-  value: { value?: unknown; reasoning?: unknown } | null;
+  /** `skipped` is set instead of `value` when the AI judge did not run on
+   * this row at all — today, a tool-call row. */
+  value: {
+    value?: unknown;
+    reasoning?: unknown;
+    skipped?: unknown;
+  } | null;
   status: string;
   created_at: string;
   completed_at: string | null;
@@ -324,6 +359,28 @@ export function computeEvaluatorHumanAgreement(
     if (valuesMatchOutput(h, machineVal, outputType)) aligned++;
   }
   return comparable > 0 ? aligned / comparable : null;
+}
+
+/**
+ * Roll one evaluator's outputs across every item in the run into a single
+ * number: the share of items it marked true (binary), or the mean score
+ * (rating). Returns null when the evaluator produced no usable values.
+ */
+export function summariseEvaluatorRuns(
+  runs: EvaluatorRunRow[],
+  ev: { evaluator_id: string; evaluator_version_id?: string },
+  jobEvaluator: JobEvaluator | null,
+): EvaluatorResultStat | null {
+  const values = runs
+    .filter(
+      (r) =>
+        r.evaluator_id === ev.evaluator_id &&
+        (!ev.evaluator_version_id ||
+          r.evaluator_version_id === ev.evaluator_version_id),
+    )
+    .map((r) => r.value?.value);
+
+  return summariseValues(values, jobEvaluator);
 }
 
 export function isBelowFullEvaluatorAgreement(
@@ -647,6 +704,9 @@ export function EvaluatorResultsPane({
     evaluator_id: string;
     evaluator_version_id?: string;
     name?: string;
+    /** Annotators may leave this evaluator blank, so it is hidden on an
+     * item where nobody labelled it and no run scored it. */
+    is_optional?: boolean;
   }[];
   evaluatorNamesById: Record<string, string>;
   /** Lookup helper: given a run row or evaluator descriptor, return the
@@ -725,27 +785,44 @@ export function EvaluatorResultsPane({
     );
   }
 
-  const visibleEvaluators = filterDisagreements
-    ? evaluators.filter((ev) => {
-        const humansForEv = humanAgreementForItem?.evaluators.find(
-          (e) => e.evaluator_id === ev.evaluator_id,
-        );
-        return (
-          !!humansForEv &&
-          humansForEv.human_annotations.length > 0 &&
-          humansForEv.agreement !== null &&
-          humansForEv.agreement !== 1
-        );
-      })
-    : evaluators;
+  const visibleEvaluators = evaluators.filter((ev) => {
+    const humansForEv = humanAgreementForItem?.evaluators.find(
+      (e) => e.evaluator_id === ev.evaluator_id,
+    );
+    const humanCount = humansForEv?.human_annotations.length ?? 0;
+    if (filterDisagreements) {
+      return (
+        !!humansForEv &&
+        humanCount > 0 &&
+        humansForEv.agreement !== null &&
+        humansForEv.agreement !== 1
+      );
+    }
+    // An optional evaluator can be left blank, so drop it from an item
+    // where nobody labelled it and no evaluator run scored it.
+    if (!ev.is_optional) return true;
+    return (
+      humanCount > 0 ||
+      runs.some(
+        (x) =>
+          x.evaluator_id === ev.evaluator_id &&
+          (!ev.evaluator_version_id ||
+            x.evaluator_version_id === ev.evaluator_version_id) &&
+          x.value?.value !== null &&
+          x.value?.value !== undefined,
+      )
+    );
+  });
 
-  if (filterDisagreements && visibleEvaluators.length === 0) {
+  if (visibleEvaluators.length === 0) {
     return (
       <div className="space-y-3">
         {descriptionBlock}
         {commentsBlock}
         <div className="border border-border rounded-xl p-4 text-sm text-muted-foreground">
-          All evaluators agree with human annotations on this item.
+          {filterDisagreements
+            ? "All evaluators agree with human annotations on this item."
+            : "Every evaluator on this item could be skipped, and none was answered or scored."}
         </div>
       </div>
     );
@@ -775,6 +852,12 @@ export function EvaluatorResultsPane({
           if (typeof v === "boolean") outputType = "binary";
           else if (typeof v === "number") outputType = "rating";
         }
+        // outputType above can flip to binary on a boolean-valued row, so
+        // gate the binary lookups on the evaluator's declared type instead.
+        const binaryScale = binaryScaleFor(
+          jobEvaluator?.output_type,
+          jobEvaluator?.output_config?.scale,
+        );
 
         const stillRunning =
           !r && (jobStatus === "in_progress" || jobStatus === "queued");
@@ -838,6 +921,29 @@ export function EvaluatorResultsPane({
               </div>
               <p className="text-xs text-red-600 dark:text-red-400">
                 No result recorded for this item.
+              </p>
+            </div>
+          );
+        }
+
+        // The judge did not run on this row, so there is no score to draw.
+        // Say why, rather than leaving an empty card behind.
+        if (isSkippedRunResult(r.value)) {
+          return (
+            <div
+              key={`${ev.evaluator_id}-${ev.evaluator_version_id ?? ""}`}
+              className="border border-border bg-muted/30 rounded-xl p-4 space-y-1.5"
+            >
+              <div className="flex items-center gap-2 flex-wrap min-w-0">
+                <h3 className="text-sm font-semibold">{evaluatorName}</h3>
+                {versionLabel && (
+                  <span className="font-mono text-[10px] px-1.5 py-0.5 rounded-md border border-foreground/20 bg-background text-foreground">
+                    {versionLabel}
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-muted-foreground">
+                {toolCallNotEvaluatedMessage("This item evaluates")}
               </p>
             </div>
           );
@@ -966,14 +1072,10 @@ export function EvaluatorResultsPane({
               score={displayScore}
               scaleMin={scaleMin}
               scaleMax={scaleMax}
-              trueLabel={getBinaryLabel(
-                jobEvaluator?.output_config?.scale ?? null,
-                true,
-              )}
-              falseLabel={getBinaryLabel(
-                jobEvaluator?.output_config?.scale ?? null,
-                false,
-              )}
+              trueLabel={getBinaryLabel(binaryScale, true)}
+              falseLabel={getBinaryLabel(binaryScale, false)}
+              trueDescription={getBinaryDescription(binaryScale, true)}
+              falseDescription={getBinaryDescription(binaryScale, false)}
               ratingScale={toRatingScale(
                 jobEvaluator?.output_config?.scale,
               )}
@@ -1210,6 +1312,12 @@ function GroupedEvaluatorCard({
   const anchorEv =
     selectedVersion?.ev ?? versions.find((x) => x.r)?.ev ?? evaluators[0];
   const jobEvaluator = getJobEvaluator(anchorEv);
+  // Never read a rating evaluator's scale as true/false, whichever way
+  // outputType above resolved.
+  const binaryScale = binaryScaleFor(
+    jobEvaluator?.output_type,
+    jobEvaluator?.output_config?.scale,
+  );
   const evaluatorName = evaluatorDisplayName(
     evaluators[0],
     evaluatorNamesById,
@@ -1289,14 +1397,10 @@ function GroupedEvaluatorCard({
         score={displayScore}
         scaleMin={scaleMin}
         scaleMax={scaleMax}
-        trueLabel={getBinaryLabel(
-          jobEvaluator?.output_config?.scale ?? null,
-          true,
-        )}
-        falseLabel={getBinaryLabel(
-          jobEvaluator?.output_config?.scale ?? null,
-          false,
-        )}
+        trueLabel={getBinaryLabel(binaryScale, true)}
+        falseLabel={getBinaryLabel(binaryScale, false)}
+        trueDescription={getBinaryDescription(binaryScale, true)}
+        falseDescription={getBinaryDescription(binaryScale, false)}
         ratingScale={toRatingScale(jobEvaluator?.output_config?.scale)}
         reasoning={displayReasoning}
       />
@@ -1338,6 +1442,9 @@ export function ItemDetailPane({
     evaluator_id: string;
     evaluator_version_id?: string;
     name?: string;
+    /** Named here so anyone rebuilding this list can see the flag exists.
+     * Rebuilding it without this drops the hiding rule silently. */
+    is_optional?: boolean;
   }[];
   evaluatorNamesById: Record<string, string>;
   getJobEvaluator: (key: {
@@ -1379,12 +1486,24 @@ export function ItemDetailPane({
       ? itemPayload.description
       : null;
 
+  // The llm / conversation panes render `TestDetailView`, which brings its own
+  // padding and a `sticky top-0` UI/JSON toggle. Adding top padding here would
+  // leave a band above the toggle that content scrolls through, so the left
+  // pane drops it for those types (same as the annotation job view).
+  const paneHasOwnPadding = itemPaneHasOwnPadding(taskType);
+
   return (
     <div className="flex flex-col md:flex-row min-h-0 flex-1 md:overflow-hidden">
-      <div className="md:flex-[5] md:min-h-0 md:overflow-y-auto p-4 md:p-6 md:border-r border-border">
+      <div
+        data-testid="item-detail-left-pane"
+        className={`md:flex-[5] md:min-h-0 md:overflow-y-auto md:border-r border-border px-4 md:px-6 ${
+          paneHasOwnPadding ? "pb-4 md:pb-6" : "py-4 md:py-6"
+        }`}
+      >
         <ItemPane item={item} taskType={taskType} />
       </div>
-      <div className="md:flex-[3] md:min-h-0 md:overflow-y-auto p-4 md:p-6">
+      <div className="md:flex-[3] md:min-h-0 md:overflow-y-auto p-4 md:p-6 space-y-3">
+        {itemPayload && <ExpectedToolCalls payload={itemPayload} />}
         <EvaluatorResultsPane
           evaluators={evaluators}
           evaluatorNamesById={evaluatorNamesById}
@@ -1410,7 +1529,7 @@ export function ItemDetailPane({
   );
 }
 
-function HumanAgreementSummary({
+function EvaluatorSummary({
   jobStatus,
   agreement,
   evaluators,
@@ -1418,63 +1537,56 @@ function HumanAgreementSummary({
   versionLabels,
   linkEvaluators,
   headerActions,
+  statusPill,
+  runs,
+  getJobEvaluator,
 }: {
   jobStatus: EvaluatorRunJob["status"];
   agreement: HumanAgreement | undefined;
+  /** Every run row in the job, used for the per-evaluator summarised value. */
+  runs: EvaluatorRunRow[];
+  getJobEvaluator: (key: {
+    evaluator_id: string;
+    evaluator_version_id?: string;
+  }) => JobEvaluator | null;
   evaluators: {
     evaluator_id: string;
     evaluator_version_id?: string;
     name?: string;
+    /** Named here so anyone rebuilding this list can see the flag exists.
+     * Rebuilding it without this drops the hiding rule silently. */
+    is_optional?: boolean;
   }[];
   evaluatorNamesById: Record<string, string>;
   versionLabels: Record<string, string>;
   linkEvaluators: boolean;
-  /** Status pill + action buttons, rendered on the heading row when the
+  /** Action buttons, rendered right-aligned on the heading row when the
    * agreement cards show (so they don't sit on their own line above). */
   headerActions?: React.ReactNode;
+  /** Run status, shown beside the heading rather than among the buttons: it
+   * is something you read, not something you click. */
+  statusPill?: React.ReactNode;
 }) {
   if (jobStatus !== "completed") return null;
-  if (!agreement || agreement.evaluators.length === 0) return null;
-
-  const allNull = agreement.evaluators.every((e) => e.agreement === null);
-  const noItems = agreement.items.length === 0;
-
-  if (allNull && noItems) {
-    return (
-      <div className="rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-900 dark:border-blue-500/30 dark:bg-blue-500/10 dark:text-blue-200 flex items-start gap-2">
-        <svg
-          className="w-4 h-4 mt-0.5 shrink-0"
-          fill="none"
-          viewBox="0 0 24 24"
-          stroke="currentColor"
-          strokeWidth={2}
-        >
-          <path
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            d="M13 16h-1v-4h-1m1-4h.01M12 2a10 10 0 100 20 10 10 0 000-20z"
-          />
-        </svg>
-        <span>
-          No human labels found on the items in this run yet. Once labelled,
-          each evaluator&apos;s alignment with humans will be shown.
-        </span>
-      </div>
-    );
-  }
+  if (evaluators.length === 0) return null;
 
   const agreementById = new Map(
-    agreement.evaluators.map((e) => [e.evaluator_id, e]),
+    (agreement?.evaluators ?? []).map((e) => [e.evaluator_id, e]),
   );
-
   return (
     <div className="space-y-2">
       <div className="flex items-start justify-between gap-3 flex-wrap">
-        <div>
-          <h2 className="text-sm font-semibold">Human agreement</h2>
-          <p className="text-xs text-muted-foreground max-w-2xl mt-1">
-            How closely each evaluator&apos;s outputs in this run match the
-            human annotations on the same items
+        {/* Shrinks rather than pushing the buttons onto their own row. The
+            buttons keep themselves right-aligned, so this does not need to
+            grow, which would squeeze the heading off narrow screens. */}
+        <div className="min-w-0">
+          <div className="flex items-center gap-2 flex-wrap">
+            <h2 className="text-sm font-semibold">Evaluator results</h2>
+            {statusPill}
+          </div>
+          <p className="text-xs text-muted-foreground mt-1 max-w-xl">
+            What each evaluator scored, and how often it matched the people who
+            labelled the same items
           </p>
         </div>
         {headerActions}
@@ -1482,30 +1594,45 @@ function HumanAgreementSummary({
       <div className="flex items-stretch gap-3 overflow-x-auto pb-1">
         {evaluators.map((ev) => {
           const row = agreementById.get(ev.evaluator_id);
-          if (!row) return null;
           const name = evaluatorDisplayName(ev, evaluatorNamesById);
-          const version = row.evaluator_version_id
+          const version = row?.evaluator_version_id
             ? (versionLabels[row.evaluator_version_id] ?? null)
             : ev.evaluator_version_id
               ? (versionLabels[ev.evaluator_version_id] ?? null)
               : null;
+          // No human labels on these items means there is nothing to put in
+          // the human agreement column, so the card leaves it out entirely
+          // rather than showing a dash. The mark on the card says why.
           const value =
-            row.agreement != null
+            row?.agreement != null
               ? `${Math.round(row.agreement * 100)}%`
-              : "—";
-          const valueClassName = agreementColor(row.agreement);
+              : null;
+          const valueClassName = agreementColor(row?.agreement);
+          // Said on the card itself, on hover, rather than in a banner above
+          // every card: this way it names which evaluator is missing labels.
+          const warning =
+            row?.agreement == null
+              ? "No human labels for this evaluator yet. Agreement will show once they are added."
+              : null;
+          const result = summariseEvaluatorRuns(
+            runs,
+            ev,
+            getJobEvaluator(ev),
+          );
           const key = `${ev.evaluator_id}-${ev.evaluator_version_id ?? ""}`;
           if (linkEvaluators) {
             return (
               <AgreementStatCard
                 key={key}
                 evaluatorPill={{
-                  href: `/evaluators/${ev.evaluator_id}`,
+                  uuid: ev.evaluator_id,
                   name,
                   versionLabel: version,
                 }}
                 value={value}
                 valueClassName={valueClassName}
+                result={result}
+                warning={warning}
               />
             );
           }
@@ -1517,6 +1644,8 @@ function HumanAgreementSummary({
               }
               value={value}
               valueClassName={valueClassName}
+              result={result}
+              warning={warning}
             />
           );
         })}
@@ -1545,6 +1674,10 @@ export interface EvaluatorRunDetailViewProps {
    * surfaces it (e.g. public pages render it in the title bar via
    * PublicPageLayout's `pills` slot). */
   hideStatusPill?: boolean;
+  /** Called with the items the filters leave visible, so the signed-in page
+   * can offer to send exactly those for review. Only that page passes it, so
+   * the public shared-link page never acts on it. */
+  onVisibleItemsChange?: (items: ReviewItem[]) => void;
 }
 
 /**
@@ -1561,14 +1694,33 @@ export function EvaluatorRunDetailView({
   actionsSlot,
   topError,
   hideStatusPill = false,
+  onVisibleItemsChange,
 }: EvaluatorRunDetailViewProps) {
   const [currentIndex, setCurrentIndex] = useState(0);
-  const [filterDisagreements, setFilterDisagreements] = useState(false);
+  // Which evaluator's judging details are open in the preview modal, if
+  // any. Only used when `linkEvaluators` is true — on public pages the
+  // pill row stays plain text and this never gets set.
+  const [previewEvaluator, setPreviewEvaluator] = useState<{
+    uuid: string;
+    name: string;
+  } | null>(null);
+  // Both filters live in the address bar, so a reload or a shared link opens
+  // the run narrowed the same way.
+  const [filterDisagreements, setFilterDisagreements] = useState(
+    () => readUrlParam(DISAGREEMENTS_PARAM) === "1",
+  );
+  const [valueFilters, setValueFilters] = useUrlValueFilters();
 
-  // Reset when filter toggles.
+  const toggleDisagreements = useCallback(() => {
+    const next = !filterDisagreements;
+    setFilterDisagreements(next);
+    writeUrlParam(DISAGREEMENTS_PARAM, next ? "1" : null);
+  }, [filterDisagreements]);
+
+  // Reset when either filter changes.
   React.useEffect(() => {
     setCurrentIndex(0);
-  }, [filterDisagreements]);
+  }, [filterDisagreements, valueFilters]);
 
   const evaluatorNamesById = useMemo(() => {
     const m: Record<string, string> = {};
@@ -1667,29 +1819,82 @@ export function EvaluatorRunDetailView({
     [job],
   );
 
-  const filteredItemsForRun = useMemo(
-    () =>
-      filterDisagreements
-        ? itemsForRun.filter((it) => {
-            const itemAgreement = job?.human_agreement?.items.find(
-              (i) => i.item_id === it.uuid,
-            );
-            if (!itemAgreement) return false;
-            return itemAgreement.evaluators.some(
-              (e) =>
-                e.human_annotations.length > 0 &&
-                e.agreement !== null &&
-                e.agreement !== 1,
-            );
-          })
-        : itemsForRun,
-    [filterDisagreements, itemsForRun, job],
-  );
+  // The disagreements filter counts only while its button is on screen. A
+  // link can carry it in, and without the button there would be no way to
+  // turn it off. Same rule as `canFilterByValue` below. Everything that
+  // narrows anything reads this, never `filterDisagreements` on its own.
+  const showDisagreementsOnly = filterDisagreements && hasDisagreements;
+
+  // Both filters apply together: an item has to satisfy every active one.
+  const jobEvaluators = useMemo(() => job?.evaluators ?? [], [job]);
+
+  // There is nothing to filter by until the run has finished and produced
+  // scores, so the control waits for the same moment as the result cards.
+  // It also renders nothing without items to narrow or an evaluator whose
+  // values can be picked, and the toolbar row must not appear for it alone.
+  const canFilterByValue =
+    job?.status === "completed" &&
+    itemsForRun.length > 0 &&
+    valueFilterEvaluators(jobEvaluators).length > 0;
+
+  const filteredItemsForRun = useMemo(() => {
+    let items = itemsForRun;
+    if (showDisagreementsOnly) {
+      items = items.filter((it) => {
+        const itemAgreement = job?.human_agreement?.items.find(
+          (i) => i.item_id === it.uuid,
+        );
+        if (!itemAgreement) return false;
+        return itemAgreement.evaluators.some(
+          (e) =>
+            e.human_annotations.length > 0 &&
+            e.agreement !== null &&
+            e.agreement !== 1,
+        );
+      });
+    }
+    // Gated on `canFilterByValue` too: without it a filter picked on one
+    // run keeps hiding items after you move to a run whose bar is hidden,
+    // and there is no control on screen to clear it.
+    if (canFilterByValue && usableValueFilters(valueFilters, jobEvaluators).length > 0) {
+      // An evaluator can have several version rows per item; any one of
+      // them matching keeps the item.
+      const scoresFor = (itemUuid: string, evaluatorId: string) =>
+        (job?.runs ?? [])
+          .filter(
+            (r) => r.item_id === itemUuid && r.evaluator_id === evaluatorId,
+          )
+          .map((r) => r.value?.value);
+      items = items.filter((it) =>
+        matchesAllValueFilters(it.uuid, valueFilters, jobEvaluators, scoresFor),
+      );
+    }
+    return items;
+  }, [
+    showDisagreementsOnly,
+    valueFilters,
+    itemsForRun,
+    job,
+    canFilterByValue,
+    jobEvaluators,
+  ]);
 
   const originalIndexByUuid = useMemo(
     () => new Map(itemsForRun.map((it, i) => [it.uuid, i + 1])),
     [itemsForRun],
   );
+
+  // Report the filtered list up so the signed-in page can offer to send
+  // exactly those items for review. The run is polled, so the list is rebuilt
+  // often; only report when the items themselves actually differ, otherwise
+  // every poll would re-render the page around us.
+  const reportedItemsRef = React.useRef<string>("");
+  useEffect(() => {
+    const key = filteredItemsForRun.map((it) => it.uuid).join(",");
+    if (key === reportedItemsRef.current) return;
+    reportedItemsRef.current = key;
+    onVisibleItemsChange?.(filteredItemsForRun);
+  }, [filteredItemsForRun, onVisibleItemsChange]);
 
   const total = filteredItemsForRun.length;
   const safeIndex = Math.min(Math.max(currentIndex, 0), Math.max(total - 1, 0));
@@ -1703,8 +1908,10 @@ export function EvaluatorRunDetailView({
     return m;
   }, [job]);
 
+  // An item counts as done as soon as every evaluator has a finished score for
+  // it, even while the rest of the run is still going.
   const itemDone = (itemId: string): boolean => {
-    if (!job || job.status !== "completed") return false;
+    if (!job) return false;
     const rs = runsByItem[itemId] ?? [];
     if (rs.length === 0 || detailsEvaluators.length === 0) return false;
     return detailsEvaluators.every((e) =>
@@ -1730,32 +1937,37 @@ export function EvaluatorRunDetailView({
     return null;
   }
 
-  const ha = job.human_agreement;
-  // The agreement cards (rendered by HumanAgreementSummary) already name the
+  // The summary cards (rendered by EvaluatorSummary) already name the
   // evaluators. When they show, the status pill + action buttons move up onto
-  // the "Human agreement" heading row instead of sitting on their own line.
+  // the "Evaluator results" heading row instead of sitting on their own line.
   const cardsWillRender =
-    job.status === "completed" &&
-    !!ha &&
-    ha.evaluators.length > 0 &&
-    !(
-      ha.evaluators.every((e) => e.agreement === null) && ha.items.length === 0
-    );
+    job.status === "completed" && detailsEvaluators.length > 0;
+
+  const doneCount = itemsForRun.filter((it) => itemDone(it.uuid)).length;
+  const showDoneCount =
+    (job.status === "in_progress" || job.status === "queued") &&
+    itemsForRun.length > 0;
 
   const statusPill = !hideStatusPill ? (
-    <span
-      className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium border ${statusPillClass(
-        job.status,
-      )}`}
-    >
-      {statusLabel(job.status)}
-    </span>
+    <>
+      <span
+        className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium border ${statusPillClass(
+          job.status,
+        )}`}
+      >
+        {statusLabel(job.status)}
+      </span>
+      {showDoneCount && (
+        <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium border tabular-nums border-yellow-200 bg-yellow-50 text-yellow-800 dark:border-yellow-500/20 dark:bg-yellow-500/10 dark:text-yellow-300">
+          {doneCount}/{itemsForRun.length}
+        </span>
+      )}
+    </>
   ) : null;
 
   const headerActions =
-    statusPill || shareSlot || actionsSlot ? (
-      <div className="flex items-center gap-2 flex-wrap shrink-0">
-        {statusPill}
+    shareSlot || actionsSlot ? (
+      <div className="flex items-center gap-2 flex-wrap shrink-0 ml-auto">
         {shareSlot}
         {actionsSlot}
       </div>
@@ -1790,14 +2002,20 @@ export function EvaluatorRunDetailView({
                     );
                     if (linkEvaluators) {
                       return (
-                        <Link
+                        <button
                           key={`${e.evaluator_id}-${e.evaluator_version_id ?? ""}`}
-                          href={`/evaluators/${e.evaluator_id}`}
+                          type="button"
+                          onClick={() =>
+                            setPreviewEvaluator({
+                              uuid: e.evaluator_id,
+                              name,
+                            })
+                          }
                           title={`Open ${name}`}
                           className={`${pillClass} hover:bg-muted hover:border-foreground/30 transition-colors cursor-pointer`}
                         >
                           {inner}
-                        </Link>
+                        </button>
                       );
                     }
                     return (
@@ -1810,6 +2028,7 @@ export function EvaluatorRunDetailView({
                     );
                   })
             )}
+            {statusPill}
           </div>
           {headerActions}
         </div>
@@ -1820,32 +2039,44 @@ export function EvaluatorRunDetailView({
         </div>
       )}
 
-      <HumanAgreementSummary
+      <EvaluatorSummary
         jobStatus={job.status}
         agreement={job.human_agreement}
+        runs={job.runs ?? []}
+        getJobEvaluator={getJobEvaluator}
         evaluators={detailsEvaluators}
         evaluatorNamesById={evaluatorNamesById}
         versionLabels={versionLabels}
         linkEvaluators={linkEvaluators}
         headerActions={cardsWillRender ? headerActions : null}
+        statusPill={cardsWillRender ? statusPill : null}
       />
 
       <div className="border border-border rounded-xl [overflow:clip] flex flex-col flex-1 min-h-0">
         <div className="flex flex-col flex-1 min-h-0">
-          {hasDisagreements && (
-            <div className="border-b border-border px-4 md:px-6 py-2.5 flex items-center justify-start">
-              <button
-                onClick={() => setFilterDisagreements((f) => !f)}
-                className={`h-8 px-3 rounded-md text-xs font-medium border transition-colors cursor-pointer ${
-                  filterDisagreements
-                    ? "border-red-400 bg-red-500/10 text-red-700 dark:border-red-500/50 dark:bg-red-500/20 dark:text-red-400"
-                    : "border-foreground/20 bg-muted/60 text-foreground hover:bg-muted hover:border-foreground/30"
-                }`}
-              >
-                {filterDisagreements
-                  ? "Showing disagreements only"
-                  : "Show disagreements only"}
-              </button>
+          {(hasDisagreements || canFilterByValue) && (
+            <div className="border-b border-border px-4 md:px-6 py-2.5 flex items-center gap-2 flex-wrap">
+              {hasDisagreements && (
+                <button
+                  onClick={toggleDisagreements}
+                  className={`h-8 px-3 rounded-md text-xs font-medium border transition-colors cursor-pointer ${
+                    filterDisagreements
+                      ? "border-red-400 bg-red-500/10 text-red-700 dark:border-red-500/50 dark:bg-red-500/20 dark:text-red-400"
+                      : "border-foreground/20 bg-muted/60 text-foreground hover:bg-muted hover:border-foreground/30"
+                  }`}
+                >
+                  {filterDisagreements
+                    ? "Showing disagreements only"
+                    : "Show disagreements only"}
+                </button>
+              )}
+              {canFilterByValue && (
+                <ItemValueFilter
+                  evaluators={jobEvaluators}
+                  filters={valueFilters}
+                  onChange={setValueFilters}
+                />
+              )}
             </div>
           )}
           <header className="border-b border-border px-4 md:px-6 py-3 grid grid-cols-[1fr_auto_1fr] items-center gap-2">
@@ -1942,7 +2173,12 @@ export function EvaluatorRunDetailView({
             <main className="flex-1 flex flex-col md:flex-row min-h-0 overflow-y-auto md:overflow-hidden">
               {!currentItem ? (
                 <div className="flex items-center justify-center h-full p-8 text-sm text-muted-foreground">
-                  No items in this run.
+                  {(canFilterByValue &&
+                    usableValueFilters(valueFilters, jobEvaluators).length >
+                      0) ||
+                  showDisagreementsOnly
+                    ? "No items match this filter."
+                    : "No items in this run."}
                 </div>
               ) : (
                 <ItemDetailPane
@@ -1962,7 +2198,7 @@ export function EvaluatorRunDetailView({
                   evaluatorVariablesByEvaluatorId={extractEvaluatorVariables(
                     currentItem.payload,
                   )}
-                  filterDisagreements={filterDisagreements}
+                  filterDisagreements={showDisagreementsOnly}
                   linkEvaluators={linkEvaluators}
                 />
               )}
@@ -1980,6 +2216,14 @@ export function EvaluatorRunDetailView({
             {job.error}
           </pre>
         </div>
+      )}
+
+      {linkEvaluators && (
+        <EvaluatorPreviewModal
+          evaluatorUuid={previewEvaluator?.uuid ?? null}
+          evaluatorName={previewEvaluator?.name}
+          onClose={() => setPreviewEvaluator(null)}
+        />
       )}
     </>
   );

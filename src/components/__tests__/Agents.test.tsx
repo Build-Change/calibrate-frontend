@@ -70,6 +70,49 @@ describe("Agents", () => {
     expect(screen.getByText("2 agents")).toBeInTheDocument();
   });
 
+  it("shows what each agent does based on interaction_type", async () => {
+    (global.fetch as jest.Mock).mockResolvedValueOnce(
+      jsonResponse([
+        {
+          uuid: "a1",
+          name: "Support Bot",
+          type: "agent",
+          interaction_type: "conversation",
+          updated_at: "2024-01-01T10:00:00.000Z",
+        },
+        {
+          uuid: "a2",
+          name: "Classifier Bot",
+          type: "agent",
+          interaction_type: "general",
+          updated_at: "2024-02-01T10:00:00.000Z",
+        },
+      ]),
+    );
+    render(<Agents />);
+
+    await waitFor(() =>
+      expect(screen.getAllByText("Support Bot")[0]).toBeInTheDocument(),
+    );
+    expect(screen.getAllByText("Conversation").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Single Agent Response").length).toBeGreaterThan(
+      0,
+    );
+  });
+
+  it("defaults to Conversation when interaction_type is missing", async () => {
+    (global.fetch as jest.Mock).mockResolvedValueOnce(
+      jsonResponse(agentsPayload),
+    );
+    render(<Agents />);
+
+    await waitFor(() =>
+      expect(screen.getAllByText("Support Bot")[0]).toBeInTheDocument(),
+    );
+    expect(screen.getAllByText("Conversation").length).toBeGreaterThan(0);
+    expect(screen.queryByText("Single Agent Response")).not.toBeInTheDocument();
+  });
+
   it("does not fetch when there is no access token", () => {
     useAccessTokenMock.mockReturnValue(null);
     render(<Agents />);
@@ -119,7 +162,9 @@ describe("Agents", () => {
     );
     render(<Agents />);
 
-    await waitFor(() => expect(signOut).toHaveBeenCalledWith({ callbackUrl: "/login" }));
+    await waitFor(() =>
+      expect(signOut).toHaveBeenCalledWith({ callbackUrl: "/login" }),
+    );
   });
 
   it("surfaces a thrown error message when BACKEND_URL is unset", async () => {
@@ -173,8 +218,18 @@ describe("Agents", () => {
   it("handles agents with missing/invalid dates by falling back to string comparison", async () => {
     (global.fetch as jest.Mock).mockResolvedValueOnce(
       jsonResponse([
-        { uuid: "b1", name: "Bad Date Agent", type: "agent", updated_at: "not-a-date" },
-        { uuid: "b2", name: "Another Agent", type: "agent", updated_at: "also-bad" },
+        {
+          uuid: "b1",
+          name: "Bad Date Agent",
+          type: "agent",
+          updated_at: "not-a-date",
+        },
+        {
+          uuid: "b2",
+          name: "Another Agent",
+          type: "agent",
+          updated_at: "also-bad",
+        },
       ]),
     );
     render(<Agents />);
@@ -207,7 +262,9 @@ describe("Agents", () => {
     );
 
     await user.click(screen.getAllByText("New agent")[0]);
-    expect(screen.getByText("Choose a name and how you want to set up your agent")).toBeInTheDocument();
+    expect(
+      screen.getByText("Choose a name and how you want to set up your agent"),
+    ).toBeInTheDocument();
 
     const nameInput = screen.getByPlaceholderText("Enter agent name");
     await user.type(nameInput, "My New Agent");
@@ -216,13 +273,21 @@ describe("Agents", () => {
     await user.click(screen.getByText("Connect your existing agent"));
     await user.click(screen.getByText("Build your agent in Calibrate"));
 
+    await user.click(screen.getByText("Next"));
+    expect(screen.getByText("What does your agent do?")).toBeInTheDocument();
+    await user.click(screen.getByText("Conversation"));
+
     (global.fetch as jest.Mock).mockResolvedValueOnce(
       jsonResponse({ uuid: "new-agent-uuid" }),
     );
 
     await user.click(screen.getByText("Create"));
 
-    await waitFor(() => expect(onNavigateToAgent).toHaveBeenCalledWith("new-agent-uuid"));
+    await waitFor(() =>
+      expect(onNavigateToAgent).toHaveBeenCalledWith("new-agent-uuid"),
+    );
+    const body = JSON.parse((global.fetch as jest.Mock).mock.calls[1][1].body);
+    expect(body.interaction_type).toBe("conversation");
   });
 
   it("creates a connection-kind agent", async () => {
@@ -235,17 +300,89 @@ describe("Agents", () => {
       expect(screen.getByText("No agents found")).toBeInTheDocument(),
     );
     await user.click(screen.getAllByText("New agent")[0]);
-    await user.type(screen.getByPlaceholderText("Enter agent name"), "Conn Agent");
+    await user.type(
+      screen.getByPlaceholderText("Enter agent name"),
+      "Conn Agent",
+    );
     await user.click(screen.getByText("Connect your existing agent"));
+    await user.click(screen.getByText("Next"));
+    await user.click(screen.getByText("Single Agent Response"));
 
     (global.fetch as jest.Mock).mockResolvedValueOnce(
       jsonResponse({ uuid: "conn-uuid" }),
     );
     await user.click(screen.getByText("Create"));
 
-    await waitFor(() => expect(onNavigateToAgent).toHaveBeenCalledWith("conn-uuid"));
+    await waitFor(() =>
+      expect(onNavigateToAgent).toHaveBeenCalledWith("conn-uuid"),
+    );
     const body = JSON.parse((global.fetch as jest.Mock).mock.calls[1][1].body);
     expect(body.type).toBe("connection");
+    expect(body.interaction_type).toBe("general");
+  });
+
+  it("opens on Conversation, marked as the most popular, ready to create", async () => {
+    (global.fetch as jest.Mock).mockResolvedValueOnce(jsonResponse([]));
+    const user = setupUser();
+    render(<Agents />);
+    await waitFor(() =>
+      expect(screen.getByText("No agents found")).toBeInTheDocument(),
+    );
+    await user.click(screen.getAllByText("New agent")[0]);
+    await user.type(
+      screen.getByPlaceholderText("Enter agent name"),
+      "Gated Agent",
+    );
+    await user.click(screen.getByText("Next"));
+
+    // Nothing to click: the common answer is already chosen, so the agent can
+    // be created straight away.
+    expect(screen.getByText("Most popular")).toBeInTheDocument();
+    expect(screen.getByText("Create")).not.toBeDisabled();
+
+    (global.fetch as jest.Mock).mockResolvedValueOnce(
+      jsonResponse({ uuid: "defaulted-agent" }),
+    );
+    await user.click(screen.getByText("Create"));
+
+    await waitFor(() =>
+      expect(
+        JSON.parse((global.fetch as jest.Mock).mock.calls[1][1].body)
+          .interaction_type,
+      ).toBe("conversation"),
+    );
+  });
+
+  it("goes back from the nature step to the setup step", async () => {
+    (global.fetch as jest.Mock).mockResolvedValueOnce(jsonResponse([]));
+    const user = setupUser();
+    render(<Agents />);
+    await waitFor(() =>
+      expect(screen.getByText("No agents found")).toBeInTheDocument(),
+    );
+    await user.click(screen.getAllByText("New agent")[0]);
+    await user.type(
+      screen.getByPlaceholderText("Enter agent name"),
+      "Back Agent",
+    );
+    await user.click(screen.getByText("Next"));
+    expect(screen.getByText("What does your agent do?")).toBeInTheDocument();
+
+    await user.click(screen.getByText("Back"));
+    expect(
+      screen.getByText("Choose a name and how you want to set up your agent"),
+    ).toBeInTheDocument();
+  });
+
+  it("disables Next on the setup step until a name is entered", async () => {
+    (global.fetch as jest.Mock).mockResolvedValueOnce(jsonResponse([]));
+    const user = setupUser();
+    render(<Agents />);
+    await waitFor(() =>
+      expect(screen.getByText("No agents found")).toBeInTheDocument(),
+    );
+    await user.click(screen.getAllByText("New agent")[0]);
+    expect(screen.getByText("Next")).toBeDisabled();
   });
 
   it("shows a name-conflict error inline when creating hits 409", async () => {
@@ -256,7 +393,12 @@ describe("Agents", () => {
       expect(screen.getByText("No agents found")).toBeInTheDocument(),
     );
     await user.click(screen.getAllByText("New agent")[0]);
-    await user.type(screen.getByPlaceholderText("Enter agent name"), "Dup Agent");
+    await user.type(
+      screen.getByPlaceholderText("Enter agent name"),
+      "Dup Agent",
+    );
+    await user.click(screen.getByText("Next"));
+    await user.click(screen.getByText("Conversation"));
 
     (global.fetch as jest.Mock).mockResolvedValueOnce({
       ok: false,
@@ -269,6 +411,8 @@ describe("Agents", () => {
 
     await user.click(screen.getByText("Create"));
 
+    // A name conflict returns the dialog to the setup step so the error
+    // shows next to the name field.
     await waitFor(() =>
       expect(screen.getByText("Agent name already exists")).toBeInTheDocument(),
     );
@@ -289,13 +433,17 @@ describe("Agents", () => {
     );
     await user.click(screen.getAllByText("New agent")[0]);
     await user.type(screen.getByPlaceholderText("Enter agent name"), "Agent X");
+    await user.click(screen.getByText("Next"));
+    await user.click(screen.getByText("Conversation"));
 
     (global.fetch as jest.Mock).mockResolvedValueOnce(
       jsonResponse(null, { ok: false, status: 401 }),
     );
     await user.click(screen.getByText("Create"));
 
-    await waitFor(() => expect(signOut).toHaveBeenCalledWith({ callbackUrl: "/login" }));
+    await waitFor(() =>
+      expect(signOut).toHaveBeenCalledWith({ callbackUrl: "/login" }),
+    );
   });
 
   it("shows a generic create failure error for a non-409/401 failure", async () => {
@@ -307,6 +455,8 @@ describe("Agents", () => {
     );
     await user.click(screen.getAllByText("New agent")[0]);
     await user.type(screen.getByPlaceholderText("Enter agent name"), "Agent Y");
+    await user.click(screen.getByText("Next"));
+    await user.click(screen.getByText("Conversation"));
 
     (global.fetch as jest.Mock).mockResolvedValueOnce({
       ok: false,
@@ -323,7 +473,7 @@ describe("Agents", () => {
     );
   });
 
-  it("submits create via Enter key when name is non-empty", async () => {
+  it("submits Next via Enter key on the setup step, reaching the nature step", async () => {
     (global.fetch as jest.Mock).mockResolvedValueOnce(jsonResponse([]));
     const onNavigateToAgent = jest.fn();
     const user = setupUser();
@@ -334,13 +484,19 @@ describe("Agents", () => {
     await user.click(screen.getAllByText("New agent")[0]);
     const input = screen.getByPlaceholderText("Enter agent name");
     await user.type(input, "Enter Agent");
+    await user.type(input, "{Enter}");
+
+    expect(screen.getByText("What does your agent do?")).toBeInTheDocument();
+    await user.click(screen.getByText("Single Agent Response"));
 
     (global.fetch as jest.Mock).mockResolvedValueOnce(
       jsonResponse({ uuid: "enter-uuid" }),
     );
-    await user.type(input, "{Enter}");
+    await user.click(screen.getByText("Create"));
 
-    await waitFor(() => expect(onNavigateToAgent).toHaveBeenCalledWith("enter-uuid"));
+    await waitFor(() =>
+      expect(onNavigateToAgent).toHaveBeenCalledWith("enter-uuid"),
+    );
   });
 
   it("closes the new agent dialog via Cancel and via the overlay", async () => {
@@ -352,7 +508,9 @@ describe("Agents", () => {
     );
 
     await user.click(screen.getAllByText("New agent")[0]);
-    expect(screen.getByText("Choose a name and how you want to set up your agent")).toBeInTheDocument();
+    expect(
+      screen.getByText("Choose a name and how you want to set up your agent"),
+    ).toBeInTheDocument();
     await user.click(screen.getByText("Cancel"));
     expect(
       screen.queryByText("Choose a name and how you want to set up your agent"),
@@ -377,7 +535,9 @@ describe("Agents", () => {
     ).toBeInTheDocument();
 
     (global.fetch as jest.Mock).mockResolvedValueOnce(jsonResponse({}));
-    const deleteConfirmButtons = screen.getAllByRole("button", { name: "Delete" });
+    const deleteConfirmButtons = screen.getAllByRole("button", {
+      name: "Delete",
+    });
     await user.click(deleteConfirmButtons[deleteConfirmButtons.length - 1]);
 
     await waitFor(() =>
@@ -502,10 +662,14 @@ describe("Agents", () => {
     (global.fetch as jest.Mock).mockResolvedValueOnce(
       jsonResponse(null, { ok: false, status: 401 }),
     );
-    const deleteConfirmButtons = screen.getAllByRole("button", { name: "Delete" });
+    const deleteConfirmButtons = screen.getAllByRole("button", {
+      name: "Delete",
+    });
     await user.click(deleteConfirmButtons[deleteConfirmButtons.length - 1]);
 
-    await waitFor(() => expect(signOut).toHaveBeenCalledWith({ callbackUrl: "/login" }));
+    await waitFor(() =>
+      expect(signOut).toHaveBeenCalledWith({ callbackUrl: "/login" }),
+    );
   });
 
   it("cannot close the delete dialog while a delete is in-flight", async () => {
@@ -527,7 +691,9 @@ describe("Agents", () => {
         resolveDelete = resolve;
       }),
     );
-    const deleteConfirmButtons = screen.getAllByRole("button", { name: "Delete" });
+    const deleteConfirmButtons = screen.getAllByRole("button", {
+      name: "Delete",
+    });
     await user.click(deleteConfirmButtons[deleteConfirmButtons.length - 1]);
 
     // Cancel button should be disabled while deleting is in-flight.
@@ -561,8 +727,12 @@ describe("Agents", () => {
     (global.fetch as jest.Mock).mockResolvedValueOnce(
       jsonResponse({ uuid: "dup-uuid" }),
     );
-    const duplicateConfirmButtons = screen.getAllByRole("button", { name: "Duplicate" });
-    await user.click(duplicateConfirmButtons[duplicateConfirmButtons.length - 1]);
+    const duplicateConfirmButtons = screen.getAllByRole("button", {
+      name: "Duplicate",
+    });
+    await user.click(
+      duplicateConfirmButtons[duplicateConfirmButtons.length - 1],
+    );
 
     await waitFor(() =>
       expect(onNavigateToAgent).toHaveBeenCalledWith("dup-uuid"),
@@ -591,8 +761,12 @@ describe("Agents", () => {
       },
       json: async () => ({ detail: "Agent name already exists" }),
     });
-    const duplicateConfirmButtons = screen.getAllByRole("button", { name: "Duplicate" });
-    await user.click(duplicateConfirmButtons[duplicateConfirmButtons.length - 1]);
+    const duplicateConfirmButtons = screen.getAllByRole("button", {
+      name: "Duplicate",
+    });
+    await user.click(
+      duplicateConfirmButtons[duplicateConfirmButtons.length - 1],
+    );
 
     await waitFor(() =>
       expect(screen.getByText("Agent name already exists")).toBeInTheDocument(),
@@ -614,9 +788,15 @@ describe("Agents", () => {
     (global.fetch as jest.Mock).mockResolvedValueOnce(
       jsonResponse(null, { ok: false, status: 401 }),
     );
-    const duplicateConfirmButtons = screen.getAllByRole("button", { name: "Duplicate" });
-    await user.click(duplicateConfirmButtons[duplicateConfirmButtons.length - 1]);
-    await waitFor(() => expect(signOut).toHaveBeenCalledWith({ callbackUrl: "/login" }));
+    const duplicateConfirmButtons = screen.getAllByRole("button", {
+      name: "Duplicate",
+    });
+    await user.click(
+      duplicateConfirmButtons[duplicateConfirmButtons.length - 1],
+    );
+    await waitFor(() =>
+      expect(signOut).toHaveBeenCalledWith({ callbackUrl: "/login" }),
+    );
   });
 
   it("shows a generic duplicate-failure message on a non-409/401 failure", async () => {
@@ -639,8 +819,12 @@ describe("Agents", () => {
       },
       json: async () => ({}),
     });
-    const duplicateConfirmButtons = screen.getAllByRole("button", { name: "Duplicate" });
-    await user.click(duplicateConfirmButtons[duplicateConfirmButtons.length - 1]);
+    const duplicateConfirmButtons = screen.getAllByRole("button", {
+      name: "Duplicate",
+    });
+    await user.click(
+      duplicateConfirmButtons[duplicateConfirmButtons.length - 1],
+    );
     await waitFor(() =>
       expect(screen.getByText("Failed to duplicate agent")).toBeInTheDocument(),
     );
@@ -676,6 +860,29 @@ describe("Agents", () => {
     );
 
     await user.click(screen.getAllByText("Support Bot")[0]);
+    expect(onNavigateToAgent).toHaveBeenCalledWith("a1");
+  });
+
+  it("navigates via onNavigateToAgent when clicking the What it does pill", async () => {
+    (global.fetch as jest.Mock).mockResolvedValueOnce(
+      jsonResponse([
+        {
+          uuid: "a1",
+          name: "Support Bot",
+          type: "agent",
+          interaction_type: "general",
+          updated_at: "2024-01-01T10:00:00.000Z",
+        },
+      ]),
+    );
+    const onNavigateToAgent = jest.fn();
+    const user = setupUser();
+    render(<Agents onNavigateToAgent={onNavigateToAgent} />);
+    await waitFor(() =>
+      expect(screen.getAllByText("Single Agent Response")[0]).toBeInTheDocument(),
+    );
+
+    await user.click(screen.getAllByText("Single Agent Response")[0]);
     expect(onNavigateToAgent).toHaveBeenCalledWith("a1");
   });
 });

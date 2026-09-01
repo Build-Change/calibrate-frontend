@@ -9,6 +9,8 @@ import {
   TestDetailView as SharedTestDetailView,
   EmptyStateView,
   EvaluationCriteriaPanel,
+  TestCouldNotRunNotice,
+  ResizeHandle,
   isTypingTarget,
   scrollRowByPage,
   type PagerNav,
@@ -16,16 +18,19 @@ import {
 import { SearchInput } from "@/components/ui/SearchInput";
 import type { DefaultEvaluatorSummary } from "@/lib/defaultEvaluators";
 import { isLabellingEligibleRaw } from "@/components/human-labelling/AddRunToLabellingTaskDialog";
+import { useResizableWidth } from "@/hooks/useResizableWidth";
+import { isUnanswered } from "@/lib/testTypes";
 
 export type TestRunResult = {
   id: string;
   name: string;
-  status: "passed" | "failed" | "running" | "pending" | "queued";
+  status: "passed" | "failed" | "running" | "pending" | "queued" | "not_run";
+  /** The test produced no answer, so `status` is not a verdict on the agent. */
+  unanswered?: boolean;
   output?: TestCaseOutput;
   testCase?: TestCaseData;
+  /** The judge's reasoning, or — when `unanswered` — why it could not run. */
   reasoning?: string;
-  evaluation?: { passed: boolean; message?: string; details?: Record<string, any> };
-  error?: string;
   /** Effective custom inputs the agent received for this case: the agent's
    * default_inputs merged with the per-case overrides. Absent when the agent
    * has no custom fields. */
@@ -50,6 +55,8 @@ type TestRunOutputsPanelProps = {
   enableEvaluatorLinks?: boolean;
   /** Default correctness evaluator used for legacy next-reply criteria. */
   legacyDefaultEvaluator?: DefaultEvaluatorSummary | null;
+  /** What to say when the run has no tests to list at all. */
+  emptyMessage?: string;
   /** Reports Previous/Next navigation state so a parent (the dialog header)
    * can render the pager. Must be a stable callback (e.g. a useState setter). */
   onNavChange?: (nav: PagerNav) => void;
@@ -76,6 +83,7 @@ export function TestRunOutputsPanel({
   evaluatorsByUuid,
   enableEvaluatorLinks = true,
   legacyDefaultEvaluator,
+  emptyMessage = "No tests to show",
   onNavChange,
   labellingSelection,
   onToggleLabellingSelection,
@@ -87,6 +95,10 @@ export function TestRunOutputsPanel({
   // navigation keeps the selection in view (a page at a time).
   const listContainerRef = useRef<HTMLDivElement>(null);
   const selectedRowRef = useRef<HTMLDivElement>(null);
+  // Both side columns start at their old fixed widths but are user-resizable,
+  // so a long input/output pair in the middle can be given more room.
+  const listPanel = useResizableWidth(320, 240, 560, "grow-right");
+  const verdictPanel = useResizableWidth(512, 320, 720, "grow-left");
 
   const toggleSection = (key: string) => {
     setCollapsedSections((prev) => {
@@ -96,13 +108,17 @@ export function TestRunOutputsPanel({
     });
   };
 
-  // A test that surfaced an `error` neither passed nor failed evaluation —
-  // it errored out. Bucket those separately from genuine evaluation failures.
-  const isErrored = (r: TestRunResult) => !!r.error;
+  // A test that produced no answer was never judged. Bucket those separately
+  // from genuine wrong answers, which the same `status` would otherwise hide.
+  const isErrored = (r: TestRunResult) => isUnanswered(r);
   const isLabellingEligible = (r: TestRunResult) =>
     isLabellingEligibleRaw({ test_case: r.testCase ?? null });
+  // Only a finished test that can actually be submitted is tickable. A test
+  // of a kind that would always be skipped gets no checkbox at all rather
+  // than one that leads nowhere.
   const isLabellingSelectable = (r: TestRunResult) =>
-    r.status === "passed" || r.status === "failed" || isErrored(r);
+    isLabellingEligible(r) &&
+    (r.status === "passed" || r.status === "failed" || isErrored(r));
   const showLabellingCheckboxes = !!onToggleLabellingSelection;
 
   const query = searchQuery.trim().toLowerCase();
@@ -126,10 +142,11 @@ export function TestRunOutputsPanel({
 
   const groups: StatusGroup[] = [
     { key: "failed", label: "Failed", dotColor: "bg-red-500", items: filteredResults.filter((r) => r.status === "failed" && !isErrored(r)) },
-    { key: "errored", label: "Errored", dotColor: "bg-amber-500", items: filteredResults.filter((r) => isErrored(r)) },
+    { key: "errored", label: "Could not be run", dotColor: "bg-amber-500", items: filteredResults.filter((r) => isErrored(r)) },
     { key: "passed", label: "Passed", dotColor: "bg-green-500", items: filteredResults.filter((r) => r.status === "passed") },
     { key: "queued", label: "Queued", dotColor: "bg-gray-400", items: filteredResults.filter((r) => r.status === "queued") },
     { key: "running", label: "Running", dotColor: "bg-yellow-500 animate-pulse", items: filteredResults.filter((r) => r.status === "running") },
+    { key: "not_run", label: "Not run", dotColor: "bg-gray-400", items: filteredResults.filter((r) => r.status === "not_run") },
     { key: "pending", label: "Pending", dotColor: "bg-gray-400", items: filteredResults.filter((r) => r.status === "pending") },
   ].filter((g) => g.items.length > 0);
 
@@ -203,9 +220,12 @@ export function TestRunOutputsPanel({
 
   return (
     <div className="flex h-full overflow-hidden" style={height ? { height } : undefined}>
-      {/* Left Panel - Test List */}
+      {/* Left Panel - Test List. The border between this and the middle
+          panel comes from the resize handle below, not this div, so the
+          hover state covers the whole divider. */}
       <div
-        className={`w-full md:w-80 border-r border-border flex flex-col overflow-hidden ${
+        style={{ "--list-w": `${listPanel.width}px` } as React.CSSProperties}
+        className={`w-full md:w-[var(--list-w)] flex flex-col overflow-hidden ${
           selectedId ? "hidden md:flex" : "flex"
         }`}
       >
@@ -220,7 +240,7 @@ export function TestRunOutputsPanel({
             <button
               type="button"
               onClick={() => onLabellingBulkToggle(visibleSelectableIds)}
-              className="text-xs text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+              className="hidden md:block text-xs text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
             >
               {allVisibleLabellingSelected ? "Deselect all" : "Select all"}
             </button>
@@ -234,6 +254,11 @@ export function TestRunOutputsPanel({
           {groups.length === 0 && query && (
             <div className="p-4 text-sm text-muted-foreground">
               No tests match &ldquo;{searchQuery}&rdquo;
+            </div>
+          )}
+          {results.length === 0 && !query && (
+            <div className="p-4 text-sm text-muted-foreground">
+              {emptyMessage}
             </div>
           )}
           {groups.map((group) => {
@@ -271,7 +296,7 @@ export function TestRunOutputsPanel({
                     type="button"
                     onClick={() => onLabellingBulkToggle(groupSelectableIds)}
                     title={groupAllSelected ? `Deselect all ${group.label.toLowerCase()}` : `Select all ${group.label.toLowerCase()}`}
-                    className="px-3 py-3 shrink-0 cursor-pointer"
+                    className="hidden md:block px-3 py-3 shrink-0 cursor-pointer"
                   >
                     <LabellingRowCheckbox checked={groupAllSelected} />
                   </button>
@@ -287,37 +312,50 @@ export function TestRunOutputsPanel({
                         selectedId === result.id ? "bg-muted" : "hover:bg-muted/50"
                       }`}
                     >
-                      {showLabellingCheckboxes && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (isLabellingSelectable(result)) {
-                              onToggleLabellingSelection(result.id);
-                            }
-                          }}
-                          disabled={!isLabellingSelectable(result)}
-                          title={
-                            isLabellingSelectable(result)
-                              ? isLabellingEligible(result)
-                                ? "Select for labelling"
-                                : "Tool-call tests will be skipped when submitting for labelling"
-                              : "Available once the test completes"
-                          }
-                          className="cursor-pointer disabled:cursor-not-allowed shrink-0"
-                        >
-                          <LabellingRowCheckbox
-                            checked={labellingSelection?.has(result.id) ?? false}
+                      {showLabellingCheckboxes &&
+                        (isLabellingEligible(result) ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isLabellingSelectable(result)) {
+                                onToggleLabellingSelection(result.id);
+                              }
+                            }}
                             disabled={!isLabellingSelectable(result)}
-                          />
-                        </button>
-                      )}
+                            title={
+                              isLabellingSelectable(result)
+                                ? "Select for labelling"
+                                : "Available once the test completes"
+                            }
+                            className="hidden md:block cursor-pointer disabled:cursor-not-allowed shrink-0"
+                          >
+                            <LabellingRowCheckbox
+                              checked={
+                                labellingSelection?.has(result.id) ?? false
+                              }
+                              disabled={!isLabellingSelectable(result)}
+                            />
+                          </button>
+                        ) : (
+                          // Keeps every row's name starting at the same place
+                          // when only some of the run's tests are tickable.
+                          <span className="hidden md:block w-5 shrink-0" />
+                        ))}
                       <button
                         type="button"
                         data-tour="run-result-row"
                         onClick={() => onSelect(result.id)}
                         className="flex-1 flex items-center gap-2 min-w-0 cursor-pointer text-left"
                       >
-                        <StatusIcon status={isErrored(result) ? "error" : result.status} />
+                        <StatusIcon
+                          status={
+                            isErrored(result)
+                              ? "error"
+                              : result.status === "not_run"
+                                ? "queued"
+                                : result.status
+                          }
+                        />
                         <span className="text-sm text-foreground truncate">{result.name}</span>
                       </button>
                     </div>
@@ -330,10 +368,12 @@ export function TestRunOutputsPanel({
         </div>
       </div>
 
+      <ResizeHandle onMouseDown={listPanel.startDrag} label="Resize test list" />
+
       {/* Middle Panel - Test Details */}
       <div
         data-tour="run-result-detail"
-        className={`flex-1 ${selectedId ? "flex" : "hidden md:flex"} flex-col overflow-hidden`}
+        className={`flex-1 min-w-0 ${selectedId ? "flex" : "hidden md:flex"} flex-col overflow-hidden`}
       >
         {selectedResult ? (
           <>
@@ -368,10 +408,18 @@ export function TestRunOutputsPanel({
       {/* Right Panel - Evaluators / Expected Tool Calls (desktop only).
           On mobile this content is rendered inline by `TestDetailView`. */}
       {selectedResult && !isErrored(selectedResult) && (selectedResult.status === "passed" || selectedResult.status === "failed") && (
-        <div
-          data-tour="run-result-verdict"
-          className="hidden md:flex w-[32rem] border-l border-border flex-col overflow-hidden"
-        >
+        <>
+          <ResizeHandle
+            onMouseDown={verdictPanel.startDrag}
+            label="Resize evaluators panel"
+          />
+          <div
+            data-tour="run-result-verdict"
+            style={
+              { "--verdict-w": `${verdictPanel.width}px` } as React.CSSProperties
+            }
+            className="hidden md:flex w-[var(--verdict-w)] flex-col overflow-hidden"
+          >
           <div className="flex-1 overflow-y-auto">
             <EvaluationCriteriaPanel
               testName={selectedResult.name}
@@ -392,7 +440,8 @@ export function TestRunOutputsPanel({
               legacyDefaultEvaluator={legacyDefaultEvaluator}
             />
           </div>
-        </div>
+          </div>
+        </>
       )}
     </div>
   );
@@ -425,6 +474,16 @@ function TestResultDetail({
     );
   }
 
+  if (result.status === "not_run") {
+    return (
+      <div className="flex items-center justify-center h-full p-6">
+        <p className="text-muted-foreground text-center">
+          This test was not run. The run was stopped before it got here.
+        </p>
+      </div>
+    );
+  }
+
   if (result.status === "running") {
     return (
       <div className="flex items-center justify-center h-full">
@@ -439,29 +498,16 @@ function TestResultDetail({
     );
   }
 
-  if (result.error) {
-    return (
-      <div className="p-4 md:p-6">
-        <div className="bg-red-500/10 border border-red-500/30 rounded-lg p-4">
-          <div className="flex items-center gap-2 mb-2">
-            <svg className="w-5 h-5 text-red-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-              <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v3.75m9-.75a9 9 0 11-18 0 9 9 0 0118 0zm-9 3.75h.008v.008H12v-.008z" />
-            </svg>
-            <span className="font-medium text-red-500">Something went wrong</span>
-          </div>
-          <p className="text-sm text-red-400">
-            We&apos;re looking into it. Please reach out to us if this issue persists.
-          </p>
-        </div>
-      </div>
-    );
+  if (isUnanswered(result)) {
+    return <TestCouldNotRunNotice reason={result.reasoning} />;
   }
 
   return (
     <SharedTestDetailView
       history={result.testCase?.history || []}
+      input={result.testCase?.input}
       output={result.output}
-      passed={result.evaluation?.passed ?? false}
+      passed={result.status === "passed"}
       reasoning={result.reasoning}
       evaluation={result.testCase?.evaluation}
       judgeResults={result.judgeResults}

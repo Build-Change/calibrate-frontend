@@ -43,7 +43,7 @@ alwaysApply: true
 className = "px-4 md:px-8 lg:px-12 py-16 md:py-24";
 ```
 
-**Image-heavy sections** (e.g., feature showcases):
+**Image-heavy sections** (e.g. feature showcases):
 
 ```tsx
 className = "px-6 md:px-8 lg:px-12 py-16 md:py-20";
@@ -653,6 +653,12 @@ className =
 - Card spacing: `space-y-3`
 - Content padding: `p-4`
 - Action area: `px-4 pb-3 pt-0`
+
+### Server-paginated list bar
+
+Use `ServerPaginatedListBar` from `@/components/ui` — do not duplicate markup. Full rules in `CLAUDE.md`.
+
+**Placement:** directly **above** the table. Wrap bar + table in `space-y-1 pt-1`; toolbar and bulk actions sit above that group in a parent with `space-y-3`. Not below the table.
 
 ### Tabs Navigation
 

@@ -2,7 +2,10 @@
 
 import React, { useMemo } from "react";
 import { LeaderboardTab, type LeaderboardColumn } from "./LeaderboardTab";
+import { RunNote } from "./RunNote";
+import { stoppedRunSentence } from "@/lib/testTypes";
 import {
+  benchmarkAnsweredPassFail,
   benchmarkRatingEvaluatorCaption,
   buildBenchmarkCombinedLeaderboardPayload,
   type BenchmarkCombinedLeaderboardPayload,
@@ -17,6 +20,7 @@ import {
   formatRating,
   METRIC_LABELS,
 } from "@/lib/llmMetrics";
+import { RESULT_TAB_LABELS } from "@/components/ui";
 
 type BenchmarkCombinedLeaderboardProps = {
   leaderboardSummary?: BenchmarkLeaderboardSummaryRow[];
@@ -26,7 +30,104 @@ type BenchmarkCombinedLeaderboardProps = {
   filename: string;
   benchmarkScoreLabel?: string;
   className?: string;
+  /** Opens the tab listing every test, so the ones that could not be run can
+   * be read. Without it the note names the tab but does not link to it. */
+  onReviewUnanswered?: () => void;
+  /** True when someone stopped the run before it finished. */
+  runStopped?: boolean;
 };
+
+/**
+ * The note above the table when some tests produced no answer. Says how many
+ * were left out, since the pass rate covers only the tests each model
+ * answered. When the models did not all lose the same tests, it says so
+ * without a count rather than picking one model's number.
+ */
+function UnansweredNote({
+  modelResults,
+  onReviewUnanswered,
+}: {
+  modelResults: BenchmarkModelLike[];
+  onReviewUnanswered?: () => void;
+}) {
+  const perModel = modelResults
+    .map((m) => benchmarkAnsweredPassFail(m))
+    .filter((c) => c !== null);
+  if (perModel.length === 0) return null;
+  const totalUnanswered = perModel.reduce((n, c) => n + c.unanswered, 0);
+  if (totalUnanswered === 0) return null;
+
+  const sameForEveryModel = perModel.every(
+    (c) =>
+      c.unanswered === perModel[0].unanswered &&
+      c.answered === perModel[0].answered,
+  );
+  const { unanswered, answered } = perModel[0];
+
+  const tab = onReviewUnanswered ? (
+    <button
+      type="button"
+      onClick={onReviewUnanswered}
+      className="font-medium text-amber-700 hover:text-amber-800 dark:text-amber-400 dark:hover:text-amber-300 cursor-pointer"
+    >
+      {RESULT_TAB_LABELS.outputs} tab
+    </button>
+  ) : (
+    <span className="font-medium">{RESULT_TAB_LABELS.outputs} tab</span>
+  );
+
+  return (
+    <RunNote>
+      {!sameForEveryModel
+          ? "Some tests could not be run and were ignored for calculating the metrics. "
+          : answered === 0
+            ? "None of the tests could be run. "
+            : `${unanswered} of ${unanswered + answered} tests could not be run and were ignored for calculating the metrics. `}
+      Review the tests that could not be run in the {tab}.
+    </RunNote>
+  );
+}
+
+/**
+ * The note above the table when someone stopped the run. Says how far it got,
+ * counted across every model, the same way the run window's summary says it.
+ */
+function StoppedNote({
+  modelResults,
+  onReviewUnanswered,
+}: {
+  modelResults: BenchmarkModelLike[];
+  onReviewUnanswered?: () => void;
+}) {
+  let ran = 0;
+  let total = 0;
+  for (const model of modelResults) {
+    const counts = benchmarkAnsweredPassFail(model);
+    if (counts) ran += counts.answered + counts.unanswered;
+    total += model.total_tests ?? model.test_results?.length ?? 0;
+  }
+
+  const tab = onReviewUnanswered ? (
+    <button
+      type="button"
+      onClick={onReviewUnanswered}
+      className="font-medium text-amber-700 hover:text-amber-800 dark:text-amber-400 dark:hover:text-amber-300 cursor-pointer"
+    >
+      {RESULT_TAB_LABELS.outputs} tab
+    </button>
+  ) : (
+    <span className="font-medium">{RESULT_TAB_LABELS.outputs} tab</span>
+  );
+
+  // The same sentence the run window's summary says, counted across every
+  // model rather than over one run's tests.
+  return (
+    <RunNote>
+      {stoppedRunSentence(ran, total)}
+      {ran > 0 ? <>. The tests that did run are in the {tab}.</> : null}
+    </RunNote>
+  );
+}
 
 function columnsFromPayload(
   payload: BenchmarkCombinedLeaderboardPayload,
@@ -143,6 +244,8 @@ export function BenchmarkCombinedLeaderboard({
   filename,
   benchmarkScoreLabel = "Test pass rate (%)",
   className,
+  onReviewUnanswered,
+  runStopped = false,
 }: BenchmarkCombinedLeaderboardProps) {
   const payload = useMemo(
     () =>
@@ -163,6 +266,16 @@ export function BenchmarkCombinedLeaderboard({
   );
 
   if (!payload || payload.rows.length === 0) {
+    if (runStopped) {
+      return (
+        <div className={className}>
+          <StoppedNote
+            modelResults={modelResults}
+            onReviewUnanswered={onReviewUnanswered}
+          />
+        </div>
+      );
+    }
     return (
       <div className="text-center py-12">
         <p className="text-sm text-muted-foreground">No leaderboard data available</p>
@@ -171,14 +284,26 @@ export function BenchmarkCombinedLeaderboard({
   }
 
   return (
-    <LeaderboardTab
-      className={className}
-      columns={columns}
-      data={payload.rows}
-      charts={payload.chartRows}
-      filename={filename}
-      getLabel={(key) => formatModelName(key)}
-      nameKey="model"
-    />
+    <div className="space-y-4">
+      {runStopped && (
+        <StoppedNote
+          modelResults={modelResults}
+          onReviewUnanswered={onReviewUnanswered}
+        />
+      )}
+      <UnansweredNote
+        modelResults={modelResults}
+        onReviewUnanswered={onReviewUnanswered}
+      />
+      <LeaderboardTab
+        className={className}
+        columns={columns}
+        data={payload.rows}
+        charts={payload.chartRows}
+        filename={filename}
+        getLabel={(key) => formatModelName(key)}
+        nameKey="model"
+      />
+    </div>
   );
 }

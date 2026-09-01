@@ -2,9 +2,9 @@
 
 import { useEffect, useMemo, useState, type DragEvent } from "react";
 import { useHideFloatingButton } from "@/components/AppLayout";
+import { CreateEvaluatorFlow } from "@/components/evaluators/CreateEvaluatorFlow";
 import {
   EVALUATOR_TYPE_LABELS,
-  EvaluatorTypePill,
   type EvaluatorType,
 } from "@/components/EvaluatorPills";
 import { apiClient, unwrapList } from "@/lib/api";
@@ -36,6 +36,7 @@ type ManageEvaluatorsDialogProps = {
   taskUuid: string;
   taskType?: EvaluatorType;
   currentEvaluatorIds: string[];
+  currentOptionalIds: string[];
   onClose: () => void;
   onSaved: () => void;
 };
@@ -45,6 +46,7 @@ export function ManageEvaluatorsDialog({
   taskUuid,
   taskType,
   currentEvaluatorIds,
+  currentOptionalIds,
   onClose,
   onSaved,
 }: ManageEvaluatorsDialogProps) {
@@ -60,7 +62,11 @@ export function ManageEvaluatorsDialog({
   const [orderedSelected, setOrderedSelected] = useState<string[]>(() => [
     ...currentEvaluatorIds,
   ]);
+  const [optionalIds, setOptionalIds] = useState<Set<string>>(
+    new Set(currentOptionalIds),
+  );
   const [search, setSearch] = useState("");
+  const [createFlowOpen, setCreateFlowOpen] = useState(false);
   const [dragSourceIdx, setDragSourceIdx] = useState<number | null>(null);
   const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
 
@@ -118,6 +124,14 @@ export function ManageEvaluatorsDialog({
     });
   };
 
+  const toggleOptional = (uuid: string) =>
+    setOptionalIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(uuid)) next.delete(uuid);
+      else next.add(uuid);
+      return next;
+    });
+
   const currentSet = useMemo(
     () => new Set(currentEvaluatorIds),
     [currentEvaluatorIds],
@@ -145,9 +159,30 @@ export function ManageEvaluatorsDialog({
     return serverOrderAfterLinkOps.some((id, i) => id !== orderedSelected[i]);
   }, [currentEvaluatorIds, toAdd, toRemove, orderedSelected]);
 
-  const hasChanges = toAdd.length > 0 || toRemove.length > 0 || orderChanged;
+  // Only evaluators still in the selection can be optional, kept in the
+  // same order as the list for a stable request body.
+  const optionalSelected = useMemo(
+    () => orderedSelected.filter((id) => optionalIds.has(id)),
+    [orderedSelected, optionalIds],
+  );
+
+  const optionalChanged = useMemo(() => {
+    const before = new Set(currentOptionalIds);
+    return (
+      optionalSelected.length !== before.size ||
+      optionalSelected.some((id) => !before.has(id))
+    );
+  }, [currentOptionalIds, optionalSelected]);
+
+  const hasChanges =
+    toAdd.length > 0 || toRemove.length > 0 || orderChanged || optionalChanged;
   const wouldRemoveAll = orderedSelected.length === 0;
-  const canSave = hasChanges && !wouldRemoveAll;
+  // If every evaluator can be skipped there is nothing an annotator has to
+  // answer, so a row could never be finished. Keep at least one required.
+  const allWouldBeOptional =
+    orderedSelected.length > 0 &&
+    optionalSelected.length === orderedSelected.length;
+  const canSave = hasChanges && !wouldRemoveAll && !allWouldBeOptional;
 
   const handleSave = async () => {
     if (!canSave || saving) return;
@@ -165,7 +200,10 @@ export function ManageEvaluatorsDialog({
         accessToken,
         {
           method: "PUT",
-          body: { evaluator_ids: orderedSelected },
+          body: {
+            evaluator_ids: orderedSelected,
+            optional_evaluator_ids: optionalSelected,
+          },
         },
       );
       onSaved();
@@ -241,37 +279,40 @@ export function ManageEvaluatorsDialog({
             <h2 className="text-base md:text-lg font-semibold text-foreground">
               Manage evaluators
             </h2>
-            <div className="text-xs md:text-sm text-muted-foreground mt-1">
-              {taskType ? (
-                <div className="inline-flex flex-wrap items-center gap-1.5">
-                  Choose
-                  <EvaluatorTypePill evaluatorType={taskType} />
-                  evaluators to align with humans
-                </div>
-              ) : (
-                "Choose evaluators to align with humans"
-              )}
-            </div>
+            <p className="text-xs md:text-sm text-muted-foreground mt-1">
+              Choose evaluators to align with humans
+            </p>
           </div>
-          <button
-            onClick={onClose}
-            disabled={saving}
-            className="flex items-center justify-center w-8 h-8 rounded-md hover:bg-muted transition-colors cursor-pointer flex-shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            <svg
-              className="w-5 h-5"
-              fill="none"
-              viewBox="0 0 24 24"
-              stroke="currentColor"
-              strokeWidth={2}
+          <div className="flex items-center gap-2 flex-shrink-0">
+            {/* Nothing that fits yet: make one here rather than leaving and
+                losing the changes on this task. */}
+            <button
+              type="button"
+              onClick={() => setCreateFlowOpen(true)}
+              className="h-9 px-3 rounded-md text-sm font-medium border border-border bg-background hover:bg-muted/50 transition-colors cursor-pointer"
             >
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                d="M6 18L18 6M6 6l12 12"
-              />
-            </svg>
-          </button>
+              New evaluator
+            </button>
+            <button
+              onClick={onClose}
+              disabled={saving}
+              className="flex items-center justify-center w-8 h-8 rounded-md hover:bg-muted transition-colors cursor-pointer flex-shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              <svg
+                className="w-5 h-5"
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+                strokeWidth={2}
+              >
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  d="M6 18L18 6M6 6l12 12"
+                />
+              </svg>
+            </button>
+          </div>
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 md:p-6 space-y-3">
@@ -298,29 +339,29 @@ export function ManageEvaluatorsDialog({
             {/* Left column: catalogue with checkboxes */}
             <div className="flex flex-col gap-2 min-w-0">
               <div className="relative">
-                <div className="absolute inset-y-0 left-0 flex items-center pl-3 pointer-events-none">
-                  <svg
-                    className="w-4 h-4 text-muted-foreground"
-                    fill="none"
-                    viewBox="0 0 24 24"
-                    stroke="currentColor"
-                    strokeWidth={2}
-                  >
-                    <path
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      d="M21 21l-5.197-5.197m0 0A7.5 7.5 0 105.196 5.196a7.5 7.5 0 0010.607 10.607z"
-                    />
-                  </svg>
+                  <div className="absolute inset-y-0 left-0 flex items-center pl-3 pointer-events-none">
+                    <svg
+                      className="w-4 h-4 text-muted-foreground"
+                      fill="none"
+                      viewBox="0 0 24 24"
+                      stroke="currentColor"
+                      strokeWidth={2}
+                    >
+                      <path
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        d="M21 21l-5.197-5.197m0 0A7.5 7.5 0 105.196 5.196a7.5 7.5 0 0010.607 10.607z"
+                      />
+                    </svg>
+                  </div>
+                  <input
+                    type="text"
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    placeholder="Search evaluators"
+                    className="w-full h-9 pl-9 pr-3 rounded-md text-sm border border-border bg-background text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-accent"
+                  />
                 </div>
-                <input
-                  type="text"
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Search evaluators"
-                  className="w-full h-9 pl-9 pr-3 rounded-md text-sm border border-border bg-background text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-accent"
-                />
-              </div>
 
               <div className="border border-border rounded-md max-h-80 overflow-y-auto divide-y divide-border">
                 {loading ? (
@@ -364,12 +405,14 @@ export function ManageEvaluatorsDialog({
                         key={ev.uuid}
                         className="flex items-start gap-3 px-3 py-2.5 hover:bg-muted/30 transition-colors cursor-pointer"
                       >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => toggle(ev.uuid)}
-                          className="mt-0.5 w-4 h-4 cursor-pointer accent-foreground"
-                        />
+                        <span className="flex h-5 items-center flex-shrink-0">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggle(ev.uuid)}
+                            className="w-4 h-4 cursor-pointer accent-foreground"
+                          />
+                        </span>
                         <div className="min-w-0 flex-1">
                           <div className="text-sm font-medium truncate">
                             {ev.name}
@@ -391,9 +434,10 @@ export function ManageEvaluatorsDialog({
             <div className="flex flex-col gap-2 min-w-0">
               {/* Match the h-9 search input height on the left so the
                   cards below line up with the catalogue list. */}
-              <p className="h-9 flex items-center text-xs text-muted-foreground">
+              <p className="min-h-9 flex items-center text-xs text-muted-foreground">
                 Drag the cards to set the order evaluators appear in across the
-                task
+                task. Mark an evaluator optional if annotators can leave it
+                blank.
               </p>
               <div className="max-h-80 overflow-y-auto space-y-2">
                 {orderedSelected.length === 0 ? (
@@ -419,7 +463,7 @@ export function ManageEvaluatorsDialog({
                         }}
                         onDrop={(e) => handleCardDrop(idx, e)}
                         onDragEnd={handleCardDragEnd}
-                        className={`flex items-start gap-2 px-3 py-2.5 rounded-md border bg-background select-none transition-all ${
+                        className={`flex items-center gap-2.5 px-3 py-2.5 rounded-md border bg-background select-none transition-all ${
                           isDropTarget
                             ? "border-foreground/60 ring-2 ring-foreground/20"
                             : "border-border"
@@ -430,7 +474,7 @@ export function ManageEvaluatorsDialog({
                         }`}
                       >
                         <svg
-                          className="w-4 h-4 text-muted-foreground mt-0.5 flex-shrink-0"
+                          className="w-4 h-4 text-muted-foreground flex-shrink-0"
                           fill="none"
                           viewBox="0 0 24 24"
                           stroke="currentColor"
@@ -443,14 +487,30 @@ export function ManageEvaluatorsDialog({
                             d="M4 6h16M4 12h16M4 18h16"
                           />
                         </svg>
-                        <span className="text-xs text-muted-foreground tabular-nums mt-0.5 w-5 flex-shrink-0">
-                          {idx + 1}.
-                        </span>
                         <div className="min-w-0 flex-1">
                           <div className="text-sm font-medium truncate">
                             {ev?.name ?? uuid.slice(0, 8)}
                           </div>
                         </div>
+                        <label
+                          draggable={false}
+                          onDragStart={(e) => e.preventDefault()}
+                          onClick={(e) => e.stopPropagation()}
+                          className={`flex-shrink-0 flex items-center gap-1.5 text-xs ${
+                            saving
+                              ? "text-muted-foreground cursor-not-allowed"
+                              : "text-muted-foreground hover:text-foreground cursor-pointer"
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={optionalIds.has(uuid)}
+                            onChange={() => toggleOptional(uuid)}
+                            disabled={saving}
+                            className="w-3.5 h-3.5 cursor-pointer accent-foreground disabled:opacity-50 disabled:cursor-not-allowed"
+                          />
+                          Optional
+                        </label>
                         <button
                           type="button"
                           onClick={() => handleRemoveSelected(uuid)}
@@ -487,6 +547,13 @@ export function ManageEvaluatorsDialog({
             </p>
           )}
 
+          {allWouldBeOptional && (
+            <p className="text-xs text-red-500">
+              At least one evaluator must stay required, so annotators always
+              have something to answer.
+            </p>
+          )}
+
           {saveError && (
             <div className="rounded-md border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-500">
               {saveError}
@@ -516,6 +583,26 @@ export function ManageEvaluatorsDialog({
           </button>
         </div>
       </div>
+
+      <CreateEvaluatorFlow
+        open={createFlowOpen}
+        onClose={() => setCreateFlowOpen(false)}
+        existingEvaluators={evaluators}
+        // A task judges one kind of thing, so the flow skips asking what for.
+        useCaseTypes={taskType ? [taskType] : undefined}
+        onCreated={(created) => {
+          setCreateFlowOpen(false);
+          setEvaluators((prev) => [
+            { ...created, evaluator_type: taskType ?? created.evaluator_type },
+            ...prev,
+          ]);
+          // Made for this task, so it starts ticked and joins the order.
+          setSelectedIds((prev) => new Set(prev).add(created.uuid));
+          setOrderedSelected((prev) =>
+            prev.includes(created.uuid) ? prev : [...prev, created.uuid],
+          );
+        }}
+      />
     </div>
   );
 }

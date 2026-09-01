@@ -7,6 +7,56 @@ import {
   readVerdictTone,
   evaluatorCardSurfaceClass,
 } from "../EvaluatorVerdictCard";
+import { fetchEvaluatorDetail } from "@/lib/evaluatorApi";
+
+jest.mock("../../hooks", () => ({
+  ...jest.requireActual("../../hooks"),
+  useAccessToken: () => "tok",
+}));
+
+jest.mock("../../lib/evaluatorApi", () => ({
+  ...jest.requireActual("../../lib/evaluatorApi"),
+  fetchEvaluatorDetail: jest.fn(),
+}));
+
+jest.mock("../../lib/reportError", () => ({ reportError: jest.fn() }));
+
+// jsdom has no ResizeObserver; the prompt preview card measures its own
+// overflow inside the modal.
+class MockResizeObserver {
+  observe() {}
+  disconnect() {}
+}
+
+beforeAll(() => {
+  (
+    global as unknown as { ResizeObserver: typeof MockResizeObserver }
+  ).ResizeObserver = MockResizeObserver;
+});
+
+const mockFetchEvaluatorDetail = fetchEvaluatorDetail as jest.Mock;
+
+beforeEach(() => {
+  mockFetchEvaluatorDetail.mockReset();
+  mockFetchEvaluatorDetail.mockResolvedValue({
+    uuid: "abc-123",
+    name: "Linked Eval",
+    description: null,
+    output_type: "binary",
+    evaluator_type: "llm",
+    live_version_index: 0,
+    versions: [
+      {
+        uuid: "v1",
+        version_number: 1,
+        judge_model: "google/gemini-2.5-flash",
+        system_prompt: "Judge the reply.",
+        output_config: null,
+        variables: null,
+      },
+    ],
+  });
+});
 
 describe("readVerdictTone", () => {
   it("returns green for binary match=true", () => {
@@ -196,6 +246,22 @@ describe("EvaluatorVerdictCard - read mode rating", () => {
     expect(screen.getByText("1 / 5")).toHaveClass("text-red-600");
   });
 
+  it("shows only the label when the score has one, not the number too", () => {
+    render(
+      <EvaluatorVerdictCard
+        mode="read"
+        name="Rating Eval"
+        outputType="rating"
+        score={3}
+        scaleMin={1}
+        scaleMax={5}
+        ratingLabel="Acceptable"
+      />,
+    );
+    expect(screen.getByText("Acceptable")).toBeInTheDocument();
+    expect(screen.queryByText("3 / 5")).not.toBeInTheDocument();
+  });
+
   it("falls back to ratingScale lookup when ratingLabel is absent", () => {
     render(
       <EvaluatorVerdictCard
@@ -239,7 +305,65 @@ describe("EvaluatorVerdictCard - header extras", () => {
     expect(screen.getByText("v3")).toBeInTheDocument();
   });
 
-  it("renders name as a link when enableLink and evaluatorUuid are set", () => {
+  it("renders Optional as a muted pill beside the name", () => {
+    render(
+      <EvaluatorVerdictCard
+        mode="write"
+        name="Script Fidelity"
+        outputType="binary"
+        isOptional
+        value={undefined}
+        comment=""
+        onValueChange={() => {}}
+        onCommentChange={() => {}}
+      />,
+    );
+    const mark = screen.getByText("Optional");
+    expect(mark.className).toContain("rounded-md");
+    expect(mark.className).toContain("border");
+    expect(screen.queryByText("Optional")?.tagName).toBe("SPAN");
+  });
+
+  it("hides the Optional pill when the evaluator is required", () => {
+    render(
+      <EvaluatorVerdictCard
+        mode="write"
+        name="Script Fidelity"
+        outputType="binary"
+        value={undefined}
+        comment=""
+        onValueChange={() => {}}
+        onCommentChange={() => {}}
+      />,
+    );
+    expect(screen.queryByText("Optional")).toBeNull();
+  });
+
+  it("keeps the version pill in the same text flow as the name", () => {
+    render(
+      <EvaluatorVerdictCard
+        mode="read"
+        name="Eval"
+        versionLabel="v3"
+        outputType="binary"
+        match={true}
+        reasoning="Because"
+      />,
+    );
+    // Name and pill share one row. A long name is shortened with an
+    // ellipsis; the pill never shrinks, so its text is never half-cut.
+    const pill = screen.getByText("v3");
+    const nameWrapper = screen.getByText("Eval").parentElement!;
+    const row = pill.parentElement!;
+    expect(nameWrapper.parentElement).toBe(row);
+    expect(row.className).toContain("flex");
+    expect(nameWrapper.className).toContain("truncate");
+    expect(nameWrapper.className).toContain("min-w-0");
+    expect(pill.className).toContain("flex-shrink-0");
+  });
+
+  it("renders name as a button that opens the evaluator's prompt in a modal when enableLink and evaluatorUuid are set", async () => {
+    const user = setupUser();
     render(
       <EvaluatorVerdictCard
         mode="read"
@@ -250,8 +374,13 @@ describe("EvaluatorVerdictCard - header extras", () => {
         evaluatorUuid="abc-123"
       />,
     );
-    const link = screen.getByRole("link", { name: "Linked Eval" });
-    expect(link).toHaveAttribute("href", "/evaluators/abc-123");
+    expect(screen.queryByRole("link", { name: "Linked Eval" })).not.toBeInTheDocument();
+    const nameButton = screen.getByRole("button", { name: "Linked Eval" });
+    await user.click(nameButton);
+    expect(
+      await screen.findByRole("heading", { name: "Linked Eval" }),
+    ).toBeInTheDocument();
+    expect(mockFetchEvaluatorDetail).toHaveBeenCalledWith("abc-123", "tok");
   });
 
   it("renders name as plain text when enableLink is false", () => {
@@ -264,6 +393,7 @@ describe("EvaluatorVerdictCard - header extras", () => {
       />,
     );
     expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Plain Eval" })).not.toBeInTheDocument();
     expect(screen.getByText("Plain Eval")).toBeInTheDocument();
   });
 
@@ -278,6 +408,7 @@ describe("EvaluatorVerdictCard - header extras", () => {
       />,
     );
     expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Plain Eval 2" })).not.toBeInTheDocument();
   });
 });
 
@@ -420,7 +551,7 @@ describe("EvaluatorVerdictCard - write mode binary", () => {
       <EvaluatorVerdictCard mode="write" name="Eval" outputType="binary" value={false} />,
     );
     expect(screen.getByRole("button", { name: "Wrong" })).toHaveClass(
-      "bg-red-100",
+      "bg-red-600",
     );
   });
 });
@@ -505,6 +636,188 @@ describe("EvaluatorVerdictCard - write mode rating", () => {
   });
 });
 
+describe("EvaluatorVerdictCard - per-option descriptions", () => {
+  it("shows the rubric under each binary option and keeps it clickable", async () => {
+    const user = setupUser();
+    const onValueChange = jest.fn();
+    render(
+      <EvaluatorVerdictCard
+        mode="write"
+        name="Eval"
+        outputType="binary"
+        trueLabel="Yes"
+        falseLabel="No"
+        trueDescription="Answers fully and states the refund window."
+        falseDescription="Leaves out the refund window."
+        onValueChange={onValueChange}
+      />,
+    );
+    expect(
+      screen.getByText("Answers fully and states the refund window."),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Leaves out the refund window."),
+    ).toBeInTheDocument();
+    // Rubrics switch the pair to the wider left-aligned layout so the
+    // text has room to wrap.
+    expect(
+      screen.getByRole("button", { name: /Answers fully/ }),
+    ).toHaveClass("text-left");
+    // The description sits inside the option button, so the whole card
+    // stays a single click target.
+    await user.click(
+      screen.getByRole("button", { name: /Leaves out the refund window/ }),
+    );
+    expect(onValueChange).toHaveBeenCalledWith(false);
+  });
+
+  it("keeps the compact binary layout when no rubric is authored", () => {
+    render(
+      <EvaluatorVerdictCard
+        mode="write"
+        name="Eval"
+        outputType="binary"
+        trueLabel="Yes"
+        falseLabel="No"
+        trueDescription="   "
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Yes" })).toHaveClass("h-9");
+  });
+
+  it("shows the rubric under each rating option alongside the number and label", async () => {
+    const user = setupUser();
+    const onValueChange = jest.fn();
+    render(
+      <EvaluatorVerdictCard
+        mode="write"
+        name="Eval"
+        outputType="rating"
+        scaleMin={1}
+        scaleMax={2}
+        ratingScale={[
+          { value: 1, description: "Ignores the question." },
+          { value: 2, name: "Good", description: "Answers it fully." },
+        ]}
+        onValueChange={onValueChange}
+      />,
+    );
+    // A level with a rubric but no name keeps just the number.
+    expect(screen.getByText("1")).toBeInTheDocument();
+    expect(screen.getByText("2 · Good")).toBeInTheDocument();
+    expect(screen.getByText("Ignores the question.")).toBeInTheDocument();
+    expect(screen.getByText("Answers it fully.")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Answers it fully/ }));
+    expect(onValueChange).toHaveBeenCalledWith(2);
+  });
+
+  it("shows only the given verdict's rubric in read mode", () => {
+    const { rerender } = render(
+      <EvaluatorVerdictCard
+        mode="read"
+        name="Eval"
+        outputType="binary"
+        match={false}
+        trueDescription="Answers fully."
+        falseDescription="Leaves out the refund window."
+      />,
+    );
+    expect(
+      screen.getByText("Leaves out the refund window."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Answers fully.")).not.toBeInTheDocument();
+
+    rerender(
+      <EvaluatorVerdictCard
+        mode="read"
+        name="Eval"
+        outputType="rating"
+        score={2}
+        scaleMin={1}
+        scaleMax={2}
+        ratingScale={[
+          { value: 1, name: "Bad", description: "Ignores the question." },
+          { value: 2, name: "Good", description: "Answers it fully." },
+        ]}
+      />,
+    );
+    expect(screen.getByText("Answers it fully.")).toBeInTheDocument();
+    expect(screen.queryByText("Ignores the question.")).not.toBeInTheDocument();
+
+    rerender(
+      <EvaluatorVerdictCard
+        mode="read"
+        name="Eval"
+        outputType="binary"
+        match={true}
+        trueDescription="Answers fully."
+        falseDescription="Leaves out the refund window."
+      />,
+    );
+    expect(screen.getByText("Answers fully.")).toBeInTheDocument();
+    expect(
+      screen.queryByText("Leaves out the refund window."),
+    ).not.toBeInTheDocument();
+  });
+
+  it("keeps the read-mode rubric under a recorded label that renames the level", () => {
+    render(
+      <EvaluatorVerdictCard
+        mode="read"
+        name="Eval"
+        outputType="rating"
+        score={2}
+        scaleMin={1}
+        scaleMax={2}
+        ratingLabel="Excellent"
+        ratingScale={[{ value: 2, name: "Good", description: "Answers it fully." }]}
+      />,
+    );
+    // The recorded name wins for the pill, but the rubric still comes
+    // from the local scale entry for this score.
+    expect(screen.getByText("Excellent")).toBeInTheDocument();
+    expect(screen.getByText("Answers it fully.")).toBeInTheDocument();
+  });
+
+  it("marks the picked option as pressed so it is not signalled by colour alone", () => {
+    render(
+      <EvaluatorVerdictCard
+        mode="write"
+        name="Eval"
+        outputType="binary"
+        trueLabel="Yes"
+        falseLabel="No"
+        value={true}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Yes" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByRole("button", { name: "No" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+  });
+
+  it("shows no rubric in read mode when there is no verdict", () => {
+    render(
+      <EvaluatorVerdictCard
+        mode="read"
+        name="Eval"
+        outputType="binary"
+        match={null}
+        trueDescription="Answers fully."
+        falseDescription="Leaves out the refund window."
+      />,
+    );
+    expect(screen.queryByText("Answers fully.")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Leaves out the refund window."),
+    ).not.toBeInTheDocument();
+  });
+});
+
 describe("EvaluatorVerdictCard - write mode variables + reasoning", () => {
   it("renders variables block inline in write mode", () => {
     render(
@@ -549,6 +862,120 @@ describe("EvaluatorVerdictCard - write mode variables + reasoning", () => {
     expect(textarea).toBeDisabled();
     expect(textarea).toHaveAttribute("placeholder", "");
     expect(screen.getByText("Reasoning")).toBeInTheDocument();
+  });
+});
+
+describe("EvaluatorVerdictCard - reasoningMode", () => {
+  it("shows 'Reasoning (optional)' when reasoningMode is absent", () => {
+    render(
+      <EvaluatorVerdictCard mode="write" name="Eval" outputType="binary" />,
+    );
+    expect(screen.getByText("Reasoning (optional)")).toBeInTheDocument();
+    expect(screen.getByRole("textbox")).toBeInTheDocument();
+  });
+
+  it("shows 'Reasoning (optional)' when reasoningMode is optional", () => {
+    render(
+      <EvaluatorVerdictCard
+        mode="write"
+        name="Eval"
+        outputType="binary"
+        reasoningMode="optional"
+      />,
+    );
+    expect(screen.getByText("Reasoning (optional)")).toBeInTheDocument();
+  });
+
+  it("drops the optional wording when reasoning is required, with no star", () => {
+    const { container } = render(
+      <EvaluatorVerdictCard
+        mode="write"
+        name="Eval"
+        outputType="binary"
+        reasoningMode="required"
+      />,
+    );
+    expect(screen.queryByText("Reasoning (optional)")).not.toBeInTheDocument();
+    expect(screen.getByText("Reasoning")).toBeInTheDocument();
+    expect(container.querySelector(".text-red-500")).toBeNull();
+    expect(screen.getByRole("textbox")).toBeInTheDocument();
+  });
+
+  it("drops the star while disabled, same as the optional wording", () => {
+    const { container } = render(
+      <EvaluatorVerdictCard
+        mode="write"
+        name="Eval"
+        outputType="binary"
+        reasoningMode="required"
+        disabled
+      />,
+    );
+    expect(screen.getByText("Reasoning")).toBeInTheDocument();
+    expect(container.querySelector(".text-red-500")).toBeNull();
+  });
+
+  it("turns the box red and says what to do when reasoning is missing", () => {
+    render(
+      <EvaluatorVerdictCard
+        mode="write"
+        name="Eval"
+        outputType="binary"
+        reasoningMode="required"
+        reasoningMissing
+      />,
+    );
+    expect(screen.getByRole("textbox").className).toContain("border-red-500");
+    expect(
+      screen.getByText("Add your reasoning for this score"),
+    ).toBeInTheDocument();
+  });
+
+  it("leaves the box unmarked until a save is refused", () => {
+    render(
+      <EvaluatorVerdictCard
+        mode="write"
+        name="Eval"
+        outputType="binary"
+        reasoningMode="required"
+      />,
+    );
+    expect(screen.getByRole("textbox").className).not.toContain(
+      "border-red-500",
+    );
+    expect(
+      screen.queryByText("Add your reasoning for this score"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("renders no reasoning box when reasoningMode is hidden", () => {
+    render(
+      <EvaluatorVerdictCard
+        mode="write"
+        name="Eval"
+        outputType="binary"
+        reasoningMode="hidden"
+      />,
+    );
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    expect(screen.queryByText(/^Reasoning/)).not.toBeInTheDocument();
+    // The verdict buttons are untouched.
+    expect(screen.getByRole("button", { name: "Correct" })).toBeInTheDocument();
+  });
+
+  it("still shows written reasoning in read mode", async () => {
+    const user = setupUser();
+    render(
+      <EvaluatorVerdictCard
+        mode="read"
+        name="Eval"
+        outputType="binary"
+        match={true}
+        reasoning="Because it matched."
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: /See reasoning/i }));
+    expect(screen.getByText("Because it matched.")).toBeInTheDocument();
   });
 });
 

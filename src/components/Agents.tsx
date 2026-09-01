@@ -3,9 +3,10 @@ import { reportError } from "@/lib/reportError";
 import { unwrapList } from "@/lib/api";
 
 import { useState, useEffect } from "react";
-import Link from "next/link";
+import { Link } from "@/lib/nav";
 import { signOut } from "next-auth/react";
 import { DeleteConfirmationDialog } from "@/components/DeleteConfirmationDialog";
+import { DuplicateAgentDialog } from "@/components/DuplicateAgentDialog";
 import { SelectCheckbox } from "@/components/ui/SelectCheckbox";
 import { useHideFloatingButton } from "@/components/AppLayout";
 import { useAccessToken, useAgentDeletion } from "@/hooks";
@@ -15,6 +16,7 @@ type Agent = {
   uuid: string;
   name: string;
   type: "agent" | "connection";
+  interaction_type?: "conversation" | "general";
   updatedAt: string; // Formatted display date
   updatedAtRaw: string; // Original date for sorting
 };
@@ -96,6 +98,8 @@ export function Agents({ onNavigateToAgent }: AgentsProps) {
               uuid: agent.uuid,
               name: agent.name || agent.agent_name || String(agent),
               type: agent.type === "connection" ? "connection" : "agent",
+              interaction_type:
+                agent.interaction_type === "general" ? "general" : "conversation",
               updatedAt: formatDate(rawDate),
               updatedAtRaw: rawDate,
             };
@@ -170,9 +174,19 @@ export function Agents({ onNavigateToAgent }: AgentsProps) {
     setAgentToDuplicate(null);
   };
 
-  // Handle agent duplicated - add to list
-  const handleAgentDuplicated = (newAgent: Agent) => {
+  // Handle agent duplicated - add to list, then open the copy
+  const handleAgentDuplicated = (newAgentUuid: string, name: string) => {
+    if (!agentToDuplicate) return;
+    const newAgent: Agent = {
+      uuid: newAgentUuid,
+      name,
+      type: agentToDuplicate.type,
+      interaction_type: agentToDuplicate.interaction_type,
+      updatedAt: formatDate(new Date().toISOString()),
+      updatedAtRaw: new Date().toISOString(),
+    };
     setAgents((prevAgents) => [newAgent, ...prevAgents]);
+    onNavigateToAgent?.(newAgentUuid);
   };
 
   const toggleSort = () => {
@@ -330,7 +344,7 @@ export function Agents({ onNavigateToAgent }: AgentsProps) {
           {/* Desktop Table View */}
           <div className="hidden md:block border border-border rounded-xl overflow-hidden">
             {/* Table Header */}
-            <div className="grid grid-cols-[40px_1fr_160px_1fr_auto_auto] gap-4 px-4 py-2 border-b border-border bg-muted/30 items-center">
+            <div className="grid grid-cols-[40px_1fr_160px_190px_200px_auto_auto] gap-4 px-4 py-2 border-b border-border bg-muted/30 items-center">
               <div className="flex items-center">
                 <SelectCheckbox
                   checked={allSelected}
@@ -344,6 +358,9 @@ export function Agents({ onNavigateToAgent }: AgentsProps) {
               </div>
               <div className="text-sm font-medium text-muted-foreground">
                 Type
+              </div>
+              <div className="text-sm font-medium text-muted-foreground">
+                Interaction type
               </div>
               <div className="text-sm font-medium text-muted-foreground">
                 <button
@@ -375,10 +392,10 @@ export function Agents({ onNavigateToAgent }: AgentsProps) {
             {sortedAgents.map((agent) => (
               <div
                 key={agent.uuid}
-                className="grid grid-cols-[40px_1fr_160px_1fr_auto_auto] gap-4 border-b border-border last:border-b-0 hover:bg-muted/20 transition-colors items-center"
+                className="grid grid-cols-[40px_1fr_160px_190px_200px_auto_auto] gap-4 px-4 border-b border-border last:border-b-0 hover:bg-muted/20 transition-colors items-center"
               >
                 {/* Selection checkbox */}
-                <div className="flex items-center pl-4">
+                <div className="flex items-center">
                   <SelectCheckbox {...agentCheckboxProps(agent)} />
                 </div>
                 {/* Name Column */}
@@ -390,7 +407,7 @@ export function Agents({ onNavigateToAgent }: AgentsProps) {
                       onNavigateToAgent(agent.uuid);
                     }
                   }}
-                  className="flex items-center px-4 py-2"
+                  className="flex items-center py-2"
                 >
                   <div className="text-sm font-medium text-foreground">
                     {agent.name}
@@ -405,7 +422,7 @@ export function Agents({ onNavigateToAgent }: AgentsProps) {
                       onNavigateToAgent(agent.uuid);
                     }
                   }}
-                  className="flex items-center px-4 py-2"
+                  className="flex items-center py-2"
                 >
                   <span
                     className={`text-xs px-2 py-1 rounded-md font-medium ${
@@ -417,6 +434,29 @@ export function Agents({ onNavigateToAgent }: AgentsProps) {
                     {agent.type === "connection" ? "Connection" : "Agent"}
                   </span>
                 </Link>
+                {/* What It Does Column */}
+                <Link
+                  href={`/agents/${agent.uuid}`}
+                  onClick={(e) => {
+                    if (onNavigateToAgent) {
+                      e.preventDefault();
+                      onNavigateToAgent(agent.uuid);
+                    }
+                  }}
+                  className="flex items-center py-2"
+                >
+                  <span
+                    className={`text-xs px-2 py-1 rounded-md font-medium ${
+                      agent.interaction_type === "general"
+                        ? "bg-teal-500/10 text-teal-600 dark:text-teal-400"
+                        : "bg-pink-500/10 text-pink-600 dark:text-pink-400"
+                    }`}
+                  >
+                    {agent.interaction_type === "general"
+                      ? "Single Agent Response"
+                      : "Conversation"}
+                  </span>
+                </Link>
                 {/* Last Updated At Column */}
                 <Link
                   href={`/agents/${agent.uuid}`}
@@ -426,7 +466,7 @@ export function Agents({ onNavigateToAgent }: AgentsProps) {
                       onNavigateToAgent(agent.uuid);
                     }
                   }}
-                  className="flex items-center px-4 py-2"
+                  className="flex items-center py-2"
                 >
                   <span className="text-sm text-muted-foreground">
                     {agent.updatedAt}
@@ -529,7 +569,7 @@ export function Agents({ onNavigateToAgent }: AgentsProps) {
                   }}
                   className="block px-4 pb-4 pt-2"
                 >
-                  <div className="flex items-center gap-2 mb-1">
+                  <div className="flex items-center flex-wrap gap-2 mb-1">
                     <div className="font-medium text-sm text-foreground">
                       {agent.name}
                     </div>
@@ -541,6 +581,17 @@ export function Agents({ onNavigateToAgent }: AgentsProps) {
                       }`}
                     >
                       {agent.type === "connection" ? "Connection" : "Agent"}
+                    </span>
+                    <span
+                      className={`text-xs px-1.5 py-0.5 rounded font-medium ${
+                        agent.interaction_type === "general"
+                          ? "bg-teal-500/10 text-teal-600 dark:text-teal-400"
+                          : "bg-pink-500/10 text-pink-600 dark:text-pink-400"
+                      }`}
+                    >
+                      {agent.interaction_type === "general"
+                        ? "Single Agent Response"
+                        : "Conversation"}
                     </span>
                   </div>
                   <div className="text-xs text-muted-foreground">
@@ -658,11 +709,10 @@ export function Agents({ onNavigateToAgent }: AgentsProps) {
       {/* Duplicate Agent Dialog */}
       {duplicateDialogOpen && agentToDuplicate && (
         <DuplicateAgentDialog
-          originalAgent={agentToDuplicate}
+          agentUuid={agentToDuplicate.uuid}
+          agentName={agentToDuplicate.name}
           onClose={closeDuplicateDialog}
           onDuplicated={handleAgentDuplicated}
-          onNavigateToAgent={onNavigateToAgent}
-          backendAccessToken={backendAccessToken ?? undefined}
         />
       )}
     </div>
@@ -680,12 +730,24 @@ function NewAgentDialog({
 }) {
   const [agentName, setAgentName] = useState("");
   const [agentKind, setAgentKind] = useState<"agent" | "connection">("agent");
+  // Most agents have a conversation, so that answer starts chosen rather than
+  // leaving the step cold. Same as the new-test screen, which opens on its
+  // most popular type.
+  const [agentNature, setAgentNature] = useState<"conversation" | "general">(
+    "conversation",
+  );
+  const [step, setStep] = useState<1 | 2>(1);
   const [isCreating, setIsCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [nameConflictError, setNameConflictError] = useState<string | null>(
     null,
   );
   const maxLength = 50;
+
+  const handleNext = () => {
+    if (!agentName.trim()) return;
+    setStep(2);
+  };
 
   const handleCreate = async () => {
     if (!agentName.trim()) return;
@@ -707,6 +769,7 @@ function NewAgentDialog({
           ? {
               name: agentName.trim(),
               type: "connection",
+              interaction_type: agentNature,
               config: {
                 agent_url: "",
                 agent_headers: {},
@@ -719,6 +782,7 @@ function NewAgentDialog({
           : {
               name: agentName.trim(),
               type: "agent",
+              interaction_type: agentNature,
             };
 
       const response = await fetch(`${backendUrl}/agents`, {
@@ -741,6 +805,7 @@ function NewAgentDialog({
         if (conflict) {
           setNameConflictError(conflict);
           setIsCreating(false);
+          setStep(1);
           return;
         }
         throw new Error("Failed to create agent");
@@ -777,384 +842,286 @@ function NewAgentDialog({
             New agent
           </h2>
           <p className="text-muted-foreground text-[15px]">
-            Choose a name and how you want to set up your agent
+            {step === 1
+              ? "Choose a name and how you want to set up your agent"
+              : "Choose what your agent does"}
           </p>
         </div>
 
-        {/* Agent Name Input */}
-        <div className="mb-5">
-          <label className="block text-[13px] font-medium text-foreground mb-2">
-            Agent name <span className="text-red-500">*</span>
-          </label>
-          <div className="relative">
-            <input
-              type="text"
-              data-tour="agent-name-input"
-              value={agentName}
-              onChange={(e) => {
-                if (e.target.value.length <= maxLength) {
-                  setAgentName(e.target.value);
-                  if (nameConflictError) setNameConflictError(null);
-                }
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && agentName.trim() && !isCreating) {
-                  handleCreate();
-                }
-              }}
-              placeholder="Enter agent name"
-              className={`w-full h-10 px-3 pr-16 rounded-md text-[13px] border bg-background text-foreground focus:outline-none focus:ring-2 focus:ring-accent focus:border-transparent ${
-                nameConflictError ? "border-red-500" : "border-border"
-              }`}
-              maxLength={maxLength}
-              autoFocus
-            />
-            <div className="absolute inset-y-0 right-0 flex items-center pr-3 pointer-events-none">
-              <span className="text-[12px] text-muted-foreground">
-                {agentName.length}/{maxLength}
-              </span>
+        {step === 1 ? (
+          <>
+            {/* Agent Name Input */}
+            <div className="mb-5">
+              <label className="block text-[13px] font-medium text-foreground mb-2">
+                Agent name <span className="text-red-500">*</span>
+              </label>
+              <div className="relative">
+                <input
+                  type="text"
+                  data-tour="agent-name-input"
+                  value={agentName}
+                  onChange={(e) => {
+                    if (e.target.value.length <= maxLength) {
+                      setAgentName(e.target.value);
+                      if (nameConflictError) setNameConflictError(null);
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && agentName.trim()) {
+                      handleNext();
+                    }
+                  }}
+                  placeholder="Enter agent name"
+                  className={`w-full h-10 px-3 pr-16 rounded-md text-[13px] border bg-background text-foreground focus:outline-none focus:ring-2 focus:ring-accent focus:border-transparent ${
+                    nameConflictError ? "border-red-500" : "border-border"
+                  }`}
+                  maxLength={maxLength}
+                  autoFocus
+                />
+                <div className="absolute inset-y-0 right-0 flex items-center pr-3 pointer-events-none">
+                  <span className="text-[12px] text-muted-foreground">
+                    {agentName.length}/{maxLength}
+                  </span>
+                </div>
+              </div>
+              {nameConflictError && (
+                <p className="mt-1 text-[13px] text-red-500">
+                  {nameConflictError}
+                </p>
+              )}
             </div>
-          </div>
-          {nameConflictError && (
-            <p className="mt-1 text-[13px] text-red-500">
-              {nameConflictError}
-            </p>
-          )}
-        </div>
 
-        {/* Agent Kind Selection */}
-        <div data-tour="agent-type-options" className="mb-5 space-y-2">
-          <label className="block text-[13px] font-medium text-foreground mb-2">
-            Setup
-          </label>
+            {/* Agent Kind Selection */}
+            <div data-tour="agent-type-options" className="mb-5 space-y-2">
+              <label className="block text-[13px] font-medium text-foreground mb-2">
+                Setup
+              </label>
 
-          {/* Build option */}
-          <button
-            type="button"
-            onClick={() => setAgentKind("agent")}
-            className={`w-full text-left p-4 rounded-lg border transition-colors cursor-pointer ${
-              agentKind === "agent"
-                ? "border-foreground bg-muted/30"
-                : "border-border hover:border-muted-foreground"
-            }`}
-          >
-            <div className="flex items-start gap-3">
-              <div
-                className={`mt-0.5 w-4 h-4 rounded-full border-2 flex-shrink-0 flex items-center justify-center ${
+              {/* Build option */}
+              <button
+                type="button"
+                data-agent-kind="agent"
+                onClick={() => setAgentKind("agent")}
+                className={`w-full text-left p-4 rounded-lg border transition-colors cursor-pointer ${
                   agentKind === "agent"
-                    ? "border-foreground"
-                    : "border-muted-foreground"
+                    ? "border-foreground bg-muted/30"
+                    : "border-border hover:border-muted-foreground"
                 }`}
               >
-                {agentKind === "agent" && (
-                  <div className="w-2 h-2 rounded-full bg-foreground" />
-                )}
-              </div>
-              <div>
-                <div className="text-[13px] font-medium text-foreground">
-                  Build your agent in Calibrate
+                <div className="flex items-start gap-3">
+                  <div
+                    className={`mt-0.5 w-4 h-4 rounded-full border-2 flex-shrink-0 flex items-center justify-center ${
+                      agentKind === "agent"
+                        ? "border-foreground"
+                        : "border-muted-foreground"
+                    }`}
+                  >
+                    {agentKind === "agent" && (
+                      <div className="w-2 h-2 rounded-full bg-foreground" />
+                    )}
+                  </div>
+                  <div>
+                    <div className="text-[13px] font-medium text-foreground">
+                      Build your agent in Calibrate
+                    </div>
+                    <div className="text-[12px] text-muted-foreground mt-0.5">
+                      Configure the LLM/STT/TTS models for your agent, set the
+                      instructions and define the tools your agent can use. All
+                      within Calibrate.
+                    </div>
+                  </div>
                 </div>
-                <div className="text-[12px] text-muted-foreground mt-0.5">
-                  Configure the LLM/STT/TTS models for your agent, set the
-                  instructions and define the tools your agent can use. All
-                  within Calibrate.
-                </div>
-              </div>
-            </div>
-          </button>
+              </button>
 
-          {/* Connect option */}
-          <button
-            type="button"
-            onClick={() => setAgentKind("connection")}
-            className={`w-full text-left p-4 rounded-lg border transition-colors cursor-pointer ${
-              agentKind === "connection"
-                ? "border-foreground bg-muted/30"
-                : "border-border hover:border-muted-foreground"
-            }`}
-          >
-            <div className="flex items-start gap-3">
-              <div
-                className={`mt-0.5 w-4 h-4 rounded-full border-2 flex-shrink-0 flex items-center justify-center ${
+              {/* Connect option */}
+              <button
+                type="button"
+                data-agent-kind="connection"
+                onClick={() => setAgentKind("connection")}
+                className={`w-full text-left p-4 rounded-lg border transition-colors cursor-pointer ${
                   agentKind === "connection"
-                    ? "border-foreground"
-                    : "border-muted-foreground"
+                    ? "border-foreground bg-muted/30"
+                    : "border-border hover:border-muted-foreground"
                 }`}
               >
-                {agentKind === "connection" && (
-                  <div className="w-2 h-2 rounded-full bg-foreground" />
+                <div className="flex items-start gap-3">
+                  <div
+                    className={`mt-0.5 w-4 h-4 rounded-full border-2 flex-shrink-0 flex items-center justify-center ${
+                      agentKind === "connection"
+                        ? "border-foreground"
+                        : "border-muted-foreground"
+                    }`}
+                  >
+                    {agentKind === "connection" && (
+                      <div className="w-2 h-2 rounded-full bg-foreground" />
+                    )}
+                  </div>
+                  <div>
+                    <div className="text-[13px] font-medium text-foreground">
+                      Connect your existing agent
+                    </div>
+                    <div className="text-[12px] text-muted-foreground mt-0.5">
+                      Provide a URL for your deployed agent. Calibrate will call
+                      it directly to run evals, benchmarks and simulations.
+                    </div>
+                  </div>
+                </div>
+              </button>
+            </div>
+
+            {/* Footer Buttons */}
+            <div className="flex items-center justify-between">
+              <button
+                onClick={onClose}
+                className="h-9 px-4 rounded-md text-[13px] font-medium bg-muted text-foreground hover:bg-muted/80 transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                data-tour="agent-next-submit"
+                onClick={handleNext}
+                disabled={!agentName.trim()}
+                className="h-9 px-4 rounded-md text-[13px] font-medium bg-foreground text-background hover:opacity-90 transition-opacity cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                Next
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            {/* Agent Nature Selection */}
+            <div data-tour="agent-nature-options" className="mb-5 space-y-2">
+              <label className="block text-[13px] font-medium text-foreground mb-2">
+                What does your agent do?
+              </label>
+
+              {/* Conversation option */}
+              <button
+                type="button"
+                data-tour="agent-nature-conversation"
+                onClick={() => setAgentNature("conversation")}
+                className={`relative w-full text-left p-4 rounded-lg border transition-colors cursor-pointer ${
+                  agentNature === "conversation"
+                    ? "border-foreground bg-muted/30"
+                    : "border-border hover:border-muted-foreground"
+                }`}
+              >
+                <div className="flex items-start gap-3">
+                  <div
+                    className={`mt-0.5 w-4 h-4 rounded-full border-2 flex-shrink-0 flex items-center justify-center ${
+                      agentNature === "conversation"
+                        ? "border-foreground"
+                        : "border-muted-foreground"
+                    }`}
+                  >
+                    {agentNature === "conversation" && (
+                      <div className="w-2 h-2 rounded-full bg-foreground" />
+                    )}
+                  </div>
+                  <div>
+                    <div className="text-[13px] font-medium text-foreground">
+                      Conversation
+                    </div>
+                    <div className="text-[12px] text-muted-foreground mt-0.5">
+                      Your agent has a conversation with a user
+                    </div>
+                  </div>
+                  {/* Most agents are this kind, so it is marked and starts
+                      chosen. The pill straddles the card's top-right corner,
+                      the same as on the new-test screen. */}
+                  <span className="absolute -top-2.5 -right-1 rounded-full bg-amber-500/15 backdrop-blur border border-amber-500/40 px-2 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                    Most popular
+                  </span>
+                </div>
+              </button>
+
+              {/* General option */}
+              <button
+                type="button"
+                data-tour="agent-nature-general"
+                onClick={() => setAgentNature("general")}
+                className={`w-full text-left p-4 rounded-lg border transition-colors cursor-pointer ${
+                  agentNature === "general"
+                    ? "border-foreground bg-muted/30"
+                    : "border-border hover:border-muted-foreground"
+                }`}
+              >
+                <div className="flex items-start gap-3">
+                  <div
+                    className={`mt-0.5 w-4 h-4 rounded-full border-2 flex-shrink-0 flex items-center justify-center ${
+                      agentNature === "general"
+                        ? "border-foreground"
+                        : "border-muted-foreground"
+                    }`}
+                  >
+                    {agentNature === "general" && (
+                      <div className="w-2 h-2 rounded-full bg-foreground" />
+                    )}
+                  </div>
+                  <div>
+                    <div className="text-[13px] font-medium text-foreground">
+                      Single Agent Response
+                    </div>
+                    <div className="text-[12px] text-muted-foreground mt-0.5">
+                      The agent takes an input and generates an output
+                    </div>
+                  </div>
+                </div>
+              </button>
+            </div>
+
+            {/* Error Message */}
+            {error && (
+              <div className="mb-5 p-3 rounded-md bg-red-500/10 border border-red-500/20">
+                <p className="text-[13px] text-red-500">{error}</p>
+              </div>
+            )}
+
+            {/* Footer Buttons */}
+            <div className="flex items-center justify-between">
+              <button
+                onClick={() => setStep(1)}
+                disabled={isCreating}
+                className="h-9 px-4 rounded-md text-[13px] font-medium bg-muted text-foreground hover:bg-muted/80 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                Back
+              </button>
+              <button
+                data-tour="agent-create-submit"
+                onClick={handleCreate}
+                disabled={isCreating}
+                className="h-9 px-4 rounded-md text-[13px] font-medium bg-foreground text-background hover:opacity-90 transition-opacity cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
+              >
+                {isCreating ? (
+                  <>
+                    <svg
+                      className="w-4 h-4 animate-spin"
+                      fill="none"
+                      viewBox="0 0 24 24"
+                    >
+                      <circle
+                        className="opacity-25"
+                        cx="12"
+                        cy="12"
+                        r="10"
+                        stroke="currentColor"
+                        strokeWidth="4"
+                      ></circle>
+                      <path
+                        className="opacity-75"
+                        fill="currentColor"
+                        d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
+                      ></path>
+                    </svg>
+                    Creating...
+                  </>
+                ) : (
+                  "Create"
                 )}
-              </div>
-              <div>
-                <div className="text-[13px] font-medium text-foreground">
-                  Connect your existing agent
-                </div>
-                <div className="text-[12px] text-muted-foreground mt-0.5">
-                  Provide a URL for your deployed agent. Calibrate will call it
-                  directly to run evals, benchmarks and simulations.
-                </div>
-              </div>
+              </button>
             </div>
-          </button>
-        </div>
-
-        {/* Error Message */}
-        {error && (
-          <div className="mb-5 p-3 rounded-md bg-red-500/10 border border-red-500/20">
-            <p className="text-[13px] text-red-500">{error}</p>
-          </div>
+          </>
         )}
-
-        {/* Footer Buttons */}
-        <div className="flex items-center justify-between">
-          <button
-            onClick={onClose}
-            className="h-9 px-4 rounded-md text-[13px] font-medium bg-muted text-foreground hover:bg-muted/80 transition-colors cursor-pointer"
-          >
-            Cancel
-          </button>
-          <button
-            data-tour="agent-create-submit"
-            onClick={handleCreate}
-            disabled={!agentName.trim() || isCreating}
-            className="h-9 px-4 rounded-md text-[13px] font-medium bg-foreground text-background hover:opacity-90 transition-opacity cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
-          >
-            {isCreating ? (
-              <>
-                <svg
-                  className="w-4 h-4 animate-spin"
-                  fill="none"
-                  viewBox="0 0 24 24"
-                >
-                  <circle
-                    className="opacity-25"
-                    cx="12"
-                    cy="12"
-                    r="10"
-                    stroke="currentColor"
-                    strokeWidth="4"
-                  ></circle>
-                  <path
-                    className="opacity-75"
-                    fill="currentColor"
-                    d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-                  ></path>
-                </svg>
-                Creating...
-              </>
-            ) : (
-              "Create"
-            )}
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function DuplicateAgentDialog({
-  originalAgent,
-  onClose,
-  onDuplicated,
-  onNavigateToAgent,
-  backendAccessToken,
-}: {
-  originalAgent: Agent;
-  onClose: () => void;
-  onDuplicated: (agent: Agent) => void;
-  onNavigateToAgent?: (agentUuid: string) => void;
-  backendAccessToken?: string;
-}) {
-  const [agentName, setAgentName] = useState(`Copy of ${originalAgent.name}`);
-  const [isDuplicating, setIsDuplicating] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [nameConflictError, setNameConflictError] = useState<string | null>(
-    null,
-  );
-  const maxLength = 50;
-
-  const handleDuplicate = async () => {
-    if (!agentName.trim()) return;
-
-    try {
-      setIsDuplicating(true);
-      setError(null);
-      setNameConflictError(null);
-      const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL;
-      if (!backendUrl) {
-        throw new Error("BACKEND_URL environment variable is not set");
-      }
-
-      // Call the duplicate endpoint
-      const response = await fetch(
-        `${backendUrl}/agents/${originalAgent.uuid}/duplicate`,
-        {
-          method: "POST",
-          headers: {
-            accept: "application/json",
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${backendAccessToken}`,
-          },
-          body: JSON.stringify({
-            name: agentName.trim(),
-          }),
-        },
-      );
-
-      if (response.status === 401) {
-        await signOut({ callbackUrl: "/login" });
-        return;
-      }
-
-      if (!response.ok) {
-        const conflict = await readNameConflictMessage(response);
-        if (conflict) {
-          setNameConflictError(conflict);
-          setIsDuplicating(false);
-          return;
-        }
-        throw new Error("Failed to duplicate agent");
-      }
-
-      const data = await response.json();
-      const newAgent: Agent = {
-        uuid: data.uuid,
-        name: agentName.trim(),
-        type: originalAgent.type,
-        updatedAt: formatDate(new Date().toISOString()),
-        updatedAtRaw: new Date().toISOString(),
-      };
-
-      onDuplicated(newAgent);
-      onClose();
-
-      if (onNavigateToAgent) {
-        onNavigateToAgent(data.uuid);
-      }
-    } catch (err) {
-      reportError("Error duplicating agent:", err);
-      setError(
-        err instanceof Error ? err.message : "Failed to duplicate agent",
-      );
-    } finally {
-      setIsDuplicating(false);
-    }
-  };
-
-  return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm"
-      onClick={onClose}
-    >
-      <div
-        className="bg-background border border-border rounded-xl p-8 max-w-lg w-full mx-4 shadow-lg"
-        onClick={(e) => e.stopPropagation()}
-      >
-        {/* Header */}
-        <div className="mb-6">
-          <h2 className="text-2xl font-semibold tracking-tight mb-1">
-            Duplicate agent
-          </h2>
-          <p className="text-muted-foreground text-[15px]">
-            Choose a name for the duplicated agent
-          </p>
-        </div>
-
-        {/* Agent Name Input */}
-        <div className="mb-6">
-          <label className="block text-[13px] font-medium text-foreground mb-2">
-            Agent Name <span className="text-red-500">*</span>
-          </label>
-          <div className="relative">
-            <input
-              type="text"
-              value={agentName}
-              onChange={(e) => {
-                if (e.target.value.length <= maxLength) {
-                  setAgentName(e.target.value);
-                  if (nameConflictError) setNameConflictError(null);
-                }
-              }}
-              placeholder="Enter agent name"
-              className={`w-full h-10 px-3 pr-16 rounded-md text-[13px] border bg-background text-foreground focus:outline-none focus:ring-2 focus:ring-accent focus:border-transparent ${
-                nameConflictError ? "border-red-500" : "border-border"
-              }`}
-              maxLength={maxLength}
-            />
-            <div className="absolute inset-y-0 right-0 flex items-center pr-3 pointer-events-none">
-              <span className="text-[12px] text-muted-foreground">
-                {agentName.length}/{maxLength}
-              </span>
-            </div>
-          </div>
-          {nameConflictError && (
-            <p className="mt-1 text-[13px] text-red-500">
-              {nameConflictError}
-            </p>
-          )}
-        </div>
-
-        {/* Error Message */}
-        {error && (
-          <div className="mb-6 p-3 rounded-md bg-red-500/10 border border-red-500/20">
-            <p className="text-[13px] text-red-500">{error}</p>
-          </div>
-        )}
-
-        {/* Footer Buttons */}
-        <div className="flex items-center justify-between">
-          <button
-            onClick={onClose}
-            className="h-9 px-4 rounded-md text-[13px] font-medium bg-muted text-foreground hover:bg-muted/80 transition-colors cursor-pointer flex items-center gap-2"
-          >
-            <svg
-              className="w-4 h-4"
-              fill="none"
-              viewBox="0 0 24 24"
-              stroke="currentColor"
-              strokeWidth={2}
-            >
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                d="M15.75 19.5L8.25 12l7.5-7.5"
-              />
-            </svg>
-            Cancel
-          </button>
-          <button
-            onClick={handleDuplicate}
-            disabled={!agentName.trim() || isDuplicating}
-            className="h-9 px-4 rounded-md text-[13px] font-medium bg-foreground text-background hover:opacity-90 transition-opacity cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
-          >
-            {isDuplicating ? (
-              <>
-                <svg
-                  className="w-4 h-4 animate-spin"
-                  fill="none"
-                  viewBox="0 0 24 24"
-                >
-                  <circle
-                    className="opacity-25"
-                    cx="12"
-                    cy="12"
-                    r="10"
-                    stroke="currentColor"
-                    strokeWidth="4"
-                  ></circle>
-                  <path
-                    className="opacity-75"
-                    fill="currentColor"
-                    d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-                  ></path>
-                </svg>
-                Duplicating...
-              </>
-            ) : (
-              "Duplicate"
-            )}
-          </button>
-        </div>
       </div>
     </div>
   );

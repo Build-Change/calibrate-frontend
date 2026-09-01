@@ -5,6 +5,11 @@ import {
   jobStatusPillClass,
   type AnnotationJobMeta,
 } from "../AnnotationJobView";
+import { ITEM_PARAM, readUrlParam } from "../valueFilterUrl";
+
+function setSearch(search: string) {
+  window.history.replaceState(null, "", `/annotate-job/tok${search}`);
+}
 
 // jsdom doesn't implement scrollIntoView; the shared conversation renderer
 // (TestDetailView, used by LlmItemPane) calls it to keep the latest message
@@ -120,7 +125,9 @@ describe("AnnotationJobView", () => {
     render(<AnnotationJobView token="tok" mode="public" />);
     expect(screen.getByText("Loading")).toBeInTheDocument();
     resolveFn(jsonResponse(jobResponse()));
-    await waitFor(() => expect(screen.getByText("My Task")).toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.getByText("My Task")).toBeInTheDocument(),
+    );
     expect(fetchMock).toHaveBeenCalledWith(
       "https://backend.example.com/public/annotation-jobs/tok",
       expect.objectContaining({ method: "GET" }),
@@ -130,18 +137,22 @@ describe("AnnotationJobView", () => {
   it("uses the viewer-token endpoint for public-readonly mode", async () => {
     fetchMock.mockResolvedValue(jsonResponse(jobResponse()));
     render(<AnnotationJobView token="tok" mode="public-readonly" />);
-    await waitFor(() => expect(screen.getByText("Correctness")).toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.getByText("Correctness")).toBeInTheDocument(),
+    );
     expect(fetchMock).toHaveBeenCalledWith(
       "https://backend.example.com/public/annotation-jobs/view/tok",
       expect.objectContaining({ method: "GET" }),
     );
   });
 
-  it("shows a 404 state", async () => {
+  it("says the link does not work, with no code on screen", async () => {
     fetchMock.mockResolvedValue(jsonResponse({}, 404));
     render(<AnnotationJobView token="bad-tok" mode="public" />);
-    await waitFor(() => expect(screen.getByText("404")).toBeInTheDocument());
-    expect(screen.getByText("Link not found")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByText("This link does not work")).toBeInTheDocument(),
+    );
+    expect(screen.queryByText("404")).not.toBeInTheDocument();
   });
 
   it("shows an error state for other non-ok statuses", async () => {
@@ -178,7 +189,11 @@ describe("AnnotationJobView", () => {
       { uuid: "ev-1", name: "Correctness" },
       { uuid: "ev-2", name: "Quality" },
     ]);
-    expect(meta.job).toEqual({ uuid: "job-1", is_public: false, view_token: null });
+    expect(meta.job).toEqual({
+      uuid: "job-1",
+      is_public: false,
+      view_token: null,
+    });
   });
 
   it("starts on the first incomplete item in write mode", async () => {
@@ -209,7 +224,9 @@ describe("AnnotationJobView", () => {
       ),
     );
     render(<AnnotationJobView token="tok" mode="public" />);
-    await waitFor(() => expect(screen.getByText("My Task")).toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.getByText("My Task")).toBeInTheDocument(),
+    );
     // item-1 has both evaluators saved, so it starts on item-2.
     expect(screen.getByText("Item 2 of 2")).toBeInTheDocument();
   });
@@ -228,7 +245,9 @@ describe("AnnotationJobView", () => {
     const user = setupUser();
     fetchMock.mockResolvedValue(jsonResponse(jobResponse()));
     render(<AnnotationJobView token="tok" mode="public" />);
-    await waitFor(() => expect(screen.getByText("Item 1 of 2")).toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.getByText("Item 1 of 2")).toBeInTheDocument(),
+    );
 
     await user.click(screen.getByRole("button", { name: "Next" }));
     expect(screen.getByText("Item 2 of 2")).toBeInTheDocument();
@@ -243,6 +262,38 @@ describe("AnnotationJobView", () => {
     expect(screen.getByText("Item 2 of 2")).toBeInTheDocument();
   });
 
+  it("keeps the address bar pointed at whichever item is open", async () => {
+    const user = setupUser();
+    fetchMock.mockResolvedValue(jsonResponse(jobResponse()));
+    render(<AnnotationJobView token="tok" mode="public" />);
+    await waitFor(() =>
+      expect(screen.getByText("Item 1 of 2")).toBeInTheDocument(),
+    );
+    expect(readUrlParam(ITEM_PARAM)).toBe("item-1");
+
+    await user.click(screen.getByRole("button", { name: "Next" }));
+    expect(screen.getByText("Item 2 of 2")).toBeInTheDocument();
+    expect(readUrlParam(ITEM_PARAM)).toBe("item-2");
+  });
+
+  it("reopens the item named in the address bar on reload, in every mode", async () => {
+    setSearch(`?${ITEM_PARAM}=item-2`);
+    fetchMock.mockResolvedValue(jsonResponse(jobResponse()));
+    render(<AnnotationJobView token="tok" mode="public" />);
+    await waitFor(() =>
+      expect(screen.getByText("Item 2 of 2")).toBeInTheDocument(),
+    );
+  });
+
+  it("falls back to the default start item when the address bar names one no longer in the job", async () => {
+    setSearch(`?${ITEM_PARAM}=item-missing`);
+    fetchMock.mockResolvedValue(jsonResponse(jobResponse()));
+    render(<AnnotationJobView token="tok" mode="public" />);
+    await waitFor(() =>
+      expect(screen.getByText("Item 1 of 2")).toBeInTheDocument(),
+    );
+  });
+
   it("shows 'No items in this job.' when there are no items", async () => {
     fetchMock.mockResolvedValue(jsonResponse(jobResponse({ items: [] })));
     render(<AnnotationJobView token="tok" mode="public" />);
@@ -255,7 +306,9 @@ describe("AnnotationJobView", () => {
     const user = setupUser();
     fetchMock.mockResolvedValueOnce(jsonResponse(jobResponse()));
     render(<AnnotationJobView token="tok" mode="public" />);
-    await waitFor(() => expect(screen.getByText("My Task")).toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.getByText("My Task")).toBeInTheDocument(),
+    );
 
     const submitButton = screen.getByRole("button", { name: "Submit & Next" });
     expect(submitButton).toBeDisabled();
@@ -292,7 +345,9 @@ describe("AnnotationJobView", () => {
       jsonResponse(jobResponse({ items: [items[0]] })),
     );
     render(<AnnotationJobView token="tok" mode="public" />);
-    await waitFor(() => expect(screen.getByText("My Task")).toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.getByText("My Task")).toBeInTheDocument(),
+    );
 
     await user.click(screen.getByRole("button", { name: "Correct" }));
     await user.click(screen.getByRole("button", { name: "3" }));
@@ -313,9 +368,15 @@ describe("AnnotationJobView", () => {
   });
 
   it("shows the completed badge and does not refire confetti on later renders", async () => {
-    fetchMock.mockResolvedValue(jsonResponse(jobResponse({ job: { ...jobResponse().job, status: "completed" } })));
+    fetchMock.mockResolvedValue(
+      jsonResponse(
+        jobResponse({ job: { ...jobResponse().job, status: "completed" } }),
+      ),
+    );
     render(<AnnotationJobView token="tok" mode="public" />);
-    await waitFor(() => expect(screen.getByText("Completed")).toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.getByText("Completed")).toBeInTheDocument(),
+    );
     // Job already loaded as completed (not a transition), so no confetti.
     expect(confettiMock).not.toHaveBeenCalled();
   });
@@ -326,7 +387,9 @@ describe("AnnotationJobView", () => {
       jsonResponse(jobResponse({ items: [items[0]] })),
     );
     render(<AnnotationJobView token="tok" mode="public" />);
-    await waitFor(() => expect(screen.getByText("My Task")).toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.getByText("My Task")).toBeInTheDocument(),
+    );
     await user.click(screen.getByRole("button", { name: "Correct" }));
     await user.click(screen.getByRole("button", { name: "3" }));
 
@@ -346,7 +409,9 @@ describe("AnnotationJobView", () => {
       jsonResponse(jobResponse({ items: [items[0]] })),
     );
     render(<AnnotationJobView token="tok" mode="public" />);
-    await waitFor(() => expect(screen.getByText("My Task")).toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.getByText("My Task")).toBeInTheDocument(),
+    );
     await user.click(screen.getByRole("button", { name: "Correct" }));
     await user.click(screen.getByRole("button", { name: "3" }));
 
@@ -389,7 +454,9 @@ describe("AnnotationJobView", () => {
     );
     render(<AnnotationJobView token="tok" mode="public" />);
     await waitFor(() =>
-      expect(screen.getByRole("button", { name: "Update" })).toBeInTheDocument(),
+      expect(
+        screen.getByRole("button", { name: "Update" }),
+      ).toBeInTheDocument(),
     );
 
     fetchMock.mockResolvedValueOnce(
@@ -420,7 +487,9 @@ describe("AnnotationJobView", () => {
       ),
     );
     render(<AnnotationJobView token="tok" mode="public" />);
-    await waitFor(() => expect(screen.getByText("My Task")).toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.getByText("My Task")).toBeInTheDocument(),
+    );
     expect(screen.getByText("existing note")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Correct" }));
@@ -433,7 +502,9 @@ describe("AnnotationJobView", () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
     const body = JSON.parse(fetchMock.mock.calls[1][1].body);
     expect(
-      body.annotations.some((a: { evaluator_id: string | null }) => a.evaluator_id === null),
+      body.annotations.some(
+        (a: { evaluator_id: string | null }) => a.evaluator_id === null,
+      ),
     ).toBe(false);
   });
 
@@ -443,7 +514,9 @@ describe("AnnotationJobView", () => {
       jsonResponse(jobResponse({ items: [items[0]] })),
     );
     render(<AnnotationJobView token="tok" mode="public" />);
-    await waitFor(() => expect(screen.getByText("My Task")).toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.getByText("My Task")).toBeInTheDocument(),
+    );
 
     await user.type(
       screen.getByPlaceholderText("Add any notes about this item"),
@@ -494,10 +567,16 @@ describe("AnnotationJobView", () => {
       ),
     );
     render(<AnnotationJobView token="tok" mode="admin" fillViewport={false} />);
-    await waitFor(() => expect(screen.getByText("Correctness")).toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.getByText("Correctness")).toBeInTheDocument(),
+    );
     // Read mode: no write buttons, no Submit button rendered.
-    expect(screen.queryByRole("button", { name: "Correct" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Submit & Next" })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Correct" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Submit & Next" }),
+    ).not.toBeInTheDocument();
     expect(screen.getByText("admin note")).toBeInTheDocument();
   });
 
@@ -506,7 +585,9 @@ describe("AnnotationJobView", () => {
       jsonResponse(jobResponse({ read_only: true, items: [items[0]] })),
     );
     render(<AnnotationJobView token="tok" mode="admin" fillViewport={false} />);
-    await waitFor(() => expect(screen.getByText("Correctness")).toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.getByText("Correctness")).toBeInTheDocument(),
+    );
     expect(screen.queryByText("Comments")).not.toBeInTheDocument();
   });
 
@@ -541,7 +622,9 @@ describe("AnnotationJobView", () => {
     );
     render(<AnnotationJobView token="tok" mode="public" />);
     await waitFor(() =>
-      expect(screen.getByText("Unsupported evaluator type (text)")).toBeInTheDocument(),
+      expect(
+        screen.getByText("Unsupported evaluator type (text)"),
+      ).toBeInTheDocument(),
     );
   });
 
@@ -567,7 +650,9 @@ describe("AnnotationJobView", () => {
       ),
     );
     render(<AnnotationJobView token="tok" mode="public" />);
-    await waitFor(() => expect(screen.getByText("hello world")).toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.getByText("hello world")).toBeInTheDocument(),
+    );
     expect(screen.getByText("hello word")).toBeInTheDocument();
   });
 
@@ -620,7 +705,9 @@ describe("AnnotationJobView", () => {
       ),
     );
     render(<AnnotationJobView token="tok" mode="public" />);
-    await waitFor(() => expect(screen.getByText("Item payload")).toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.getByText("Item payload")).toBeInTheDocument(),
+    );
     expect(screen.getByText(/"foo": "bar"/)).toBeInTheDocument();
   });
 
@@ -685,16 +772,12 @@ describe("AnnotationJobView", () => {
     await user.click(screen.getByRole("button", { name: "Correct" }));
     await user.click(screen.getByRole("button", { name: "Next" }));
 
-    expect(
-      screen.getByText("Review incomplete"),
-    ).toBeInTheDocument();
+    expect(screen.getByText("Review incomplete")).toBeInTheDocument();
     // Still on item 1, nothing saved.
     expect(screen.getByText("Item 1 of 2")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Stay" }));
-    expect(
-      screen.queryByText("Review incomplete"),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByText("Review incomplete")).not.toBeInTheDocument();
     expect(screen.getByText("Item 1 of 2")).toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
@@ -732,9 +815,7 @@ describe("AnnotationJobView", () => {
     );
     await user.click(screen.getByRole("button", { name: "Next" }));
 
-    expect(
-      screen.getByText("Review incomplete"),
-    ).toBeInTheDocument();
+    expect(screen.getByText("Review incomplete")).toBeInTheDocument();
   });
 
   it("does not re-save an already-submitted item when navigating away", async () => {
@@ -790,6 +871,748 @@ describe("AnnotationJobView", () => {
     expect(screen.getByText("Item 1 of 2")).toBeInTheDocument();
   });
 
+  describe("admin value filter", () => {
+    const ann = (item: string, ev: string, value: unknown) => ({
+      uuid: `${item}-${ev}`,
+      job_id: "job-1",
+      item_id: item,
+      evaluator_id: ev,
+      value: { value },
+      created_at: "",
+      updated_at: "",
+    });
+
+    // item-1: Correct / 3, item-2: Wrong / 5.
+    const annotations = [
+      ann("item-1", "ev-1", true),
+      ann("item-1", "ev-2", 3),
+      ann("item-2", "ev-1", false),
+      ann("item-2", "ev-2", 5),
+    ];
+
+    const renderAdmin = async (
+      overrides: Record<string, unknown> = {},
+      itemCount = 2,
+    ) => {
+      fetchMock.mockResolvedValue(
+        jsonResponse(
+          jobResponse({ read_only: true, annotations, ...overrides }),
+        ),
+      );
+      const user = setupUser();
+      render(
+        <AnnotationJobView token="tok" mode="admin" fillViewport={false} />,
+      );
+      await waitFor(() =>
+        expect(screen.getByText(`Item 1 of ${itemCount}`)).toBeInTheDocument(),
+      );
+      return user;
+    };
+
+    // Open the filter bar's panel, pick an evaluator, then tick one value.
+    const addFilter = async (
+      user: ReturnType<typeof setupUser>,
+      evaluatorName: string,
+      valueLabel: string,
+    ) => {
+      await user.click(screen.getByRole("button", { name: "+ Add filter" }));
+      // The row in the panel reads "<name> ›".
+      await user.click(
+        screen.getByRole("button", { name: `${evaluatorName} ›` }),
+      );
+      await user.click(screen.getByRole("button", { name: valueLabel }));
+    };
+
+    const queryAddFilter = () =>
+      screen.queryByRole("button", { name: "+ Add filter" });
+
+    it("does not show the filter in the annotator view", async () => {
+      fetchMock.mockResolvedValue(jsonResponse(jobResponse()));
+      render(<AnnotationJobView token="tok" mode="public" />);
+      await waitFor(() =>
+        expect(screen.getByText("Item 1 of 2")).toBeInTheDocument(),
+      );
+      expect(queryAddFilter()).not.toBeInTheDocument();
+    });
+
+    it("does not show the filter before anything has been labelled", async () => {
+      fetchMock.mockResolvedValue(
+        jsonResponse(jobResponse({ read_only: true, annotations: [] })),
+      );
+      render(
+        <AnnotationJobView token="tok" mode="admin" fillViewport={false} />,
+      );
+      await waitFor(() =>
+        expect(screen.getByText("Item 1 of 2")).toBeInTheDocument(),
+      );
+      expect(queryAddFilter()).not.toBeInTheDocument();
+    });
+
+    it("does not show the filter on the shared read-only link", async () => {
+      // That viewer sees the job as it was labelled, with no controls of
+      // their own — the filter belongs to whoever owns the task.
+      fetchMock.mockResolvedValue(
+        jsonResponse(jobResponse({ read_only: true, annotations })),
+      );
+      render(
+        <AnnotationJobView
+          token="tok"
+          mode="public-readonly"
+          fillViewport={false}
+        />,
+      );
+      await waitFor(() =>
+        expect(screen.getByText("Item 1 of 2")).toBeInTheDocument(),
+      );
+      expect(queryAddFilter()).not.toBeInTheDocument();
+    });
+
+    it("narrows the item strip to items scored a picked rating", async () => {
+      const user = await renderAdmin();
+      await addFilter(user, "Quality", "5");
+
+      expect(
+        screen.getByRole("button", { name: "Quality is 5" }),
+      ).toBeInTheDocument();
+      expect(screen.getByText("Item 1 of 1")).toBeInTheDocument();
+      // Only item-2 matched, and it keeps its original number.
+      expect(screen.getAllByTitle(/^Item 2/)).toHaveLength(2);
+      expect(screen.queryByTitle(/^Item 1/)).not.toBeInTheDocument();
+      expect(screen.getByText("Item Two")).toBeInTheDocument();
+    });
+
+    it("narrows the item strip on a binary evaluator's verdict", async () => {
+      const user = await renderAdmin();
+      await addFilter(user, "Correctness", "Wrong");
+
+      expect(
+        screen.getByRole("button", { name: "Correctness is Wrong" }),
+      ).toBeInTheDocument();
+      expect(screen.getByText("Item 1 of 1")).toBeInTheDocument();
+      expect(screen.getAllByTitle(/^Item 2/)).toHaveLength(2);
+    });
+
+    it("keeps only the items matching every filter when two are on", async () => {
+      // item-3 is the only one that is both Correct and scored 5.
+      const thirdItem = {
+        id: 3,
+        uuid: "item-3",
+        task_id: "task-1",
+        payload: { name: "Item Three", chat_history: [], agent_response: "yo" },
+        created_at: "2024-01-03",
+        deleted_at: null,
+      };
+      const user = await renderAdmin(
+        {
+          items: [...items, thirdItem],
+          annotations: [
+            ...annotations,
+            ann("item-3", "ev-1", true),
+            ann("item-3", "ev-2", 5),
+          ],
+        },
+        3,
+      );
+
+      await addFilter(user, "Correctness", "Correct");
+      // Correct alone still leaves item-1 and item-3.
+      expect(screen.getByText("Item 1 of 2")).toBeInTheDocument();
+
+      await addFilter(user, "Quality", "5");
+      expect(screen.getByText("Item 1 of 1")).toBeInTheDocument();
+      expect(screen.getByText("Item Three")).toBeInTheDocument();
+      expect(screen.getAllByTitle(/^Item 3/)).toHaveLength(2);
+      expect(screen.queryByTitle(/^Item 1/)).not.toBeInTheDocument();
+      expect(screen.queryByTitle(/^Item 2/)).not.toBeInTheDocument();
+    });
+
+    it("says nothing matches when no item has the picked value", async () => {
+      const user = await renderAdmin();
+      await addFilter(user, "Quality", "4");
+
+      expect(
+        screen.getByText("No items match this filter."),
+      ).toBeInTheDocument();
+      expect(screen.getByText("Item 0 of 0")).toBeInTheDocument();
+    });
+
+    it("restores the full list when the filter tag is removed", async () => {
+      const user = await renderAdmin();
+      await addFilter(user, "Quality", "5");
+      expect(screen.getByText("Item 1 of 1")).toBeInTheDocument();
+
+      await user.click(
+        screen.getByRole("button", { name: "Remove Quality is 5" }),
+      );
+      expect(screen.getByText("Item 1 of 2")).toBeInTheDocument();
+      expect(screen.getAllByTitle(/^Item 1/)).toHaveLength(2);
+      expect(screen.getByText("Item One")).toBeInTheDocument();
+    });
+
+    it("shows Clear all only once two filters are on and drops both", async () => {
+      const user = await renderAdmin();
+      await addFilter(user, "Correctness", "Wrong");
+      expect(
+        screen.queryByRole("button", { name: "Clear all" }),
+      ).not.toBeInTheDocument();
+
+      await addFilter(user, "Quality", "5");
+      await user.click(screen.getByRole("button", { name: "Clear all" }));
+
+      expect(screen.getByText("Item 1 of 2")).toBeInTheDocument();
+      expect(
+        screen.queryByText("Correctness is Wrong"),
+      ).not.toBeInTheDocument();
+      expect(screen.queryByText("Quality is 5")).not.toBeInTheDocument();
+    });
+  });
+
+  describe("reporting the items on screen", () => {
+    // The filter row is the only thing that draws this strip. Its own class
+    // list is what tells it apart from the rows around it.
+    const filterStrips = () =>
+      document.querySelectorAll("div.py-2\\.5.flex-wrap");
+
+    const ann = (item: string, ev: string, value: unknown) => ({
+      uuid: `${item}-${ev}`,
+      job_id: "job-1",
+      item_id: item,
+      evaluator_id: ev,
+      value: { value },
+      created_at: "",
+      updated_at: "",
+    });
+
+    it("reports every item when nothing is filtered out", async () => {
+      fetchMock.mockResolvedValue(jsonResponse(jobResponse()));
+      const onVisibleItemsChange = jest.fn();
+      render(
+        <AnnotationJobView
+          token="tok"
+          mode="public"
+          onVisibleItemsChange={onVisibleItemsChange}
+        />,
+      );
+      await waitFor(() =>
+        expect(screen.getByText("Item 1 of 2")).toBeInTheDocument(),
+      );
+      expect(
+        onVisibleItemsChange.mock.calls
+          .at(-1)![0]
+          .map((it: { uuid: string }) => it.uuid),
+      ).toEqual(["item-1", "item-2"]);
+    });
+
+    it("reports the narrowed list when a filter is applied", async () => {
+      fetchMock.mockResolvedValue(
+        jsonResponse(
+          jobResponse({
+            read_only: true,
+            annotations: [ann("item-1", "ev-2", 3), ann("item-2", "ev-2", 5)],
+          }),
+        ),
+      );
+      const onVisibleItemsChange = jest.fn();
+      const user = setupUser();
+      render(
+        <AnnotationJobView
+          token="tok"
+          mode="admin"
+          fillViewport={false}
+          onVisibleItemsChange={onVisibleItemsChange}
+        />,
+      );
+      await waitFor(() =>
+        expect(screen.getByText("Item 1 of 2")).toBeInTheDocument(),
+      );
+
+      await user.click(screen.getByRole("button", { name: "+ Add filter" }));
+      await user.click(screen.getByRole("button", { name: "Quality ›" }));
+      await user.click(screen.getByRole("button", { name: "5" }));
+
+      expect(screen.getByText("Item 1 of 1")).toBeInTheDocument();
+      expect(
+        onVisibleItemsChange.mock.calls
+          .at(-1)![0]
+          .map((it: { uuid: string }) => it.uuid),
+      ).toEqual(["item-2"]);
+    });
+
+    it("draws no filter strip in the annotator view", async () => {
+      fetchMock.mockResolvedValue(jsonResponse(jobResponse()));
+      render(
+        <AnnotationJobView
+          token="tok"
+          mode="public"
+          onVisibleItemsChange={jest.fn()}
+        />,
+      );
+      await waitFor(() =>
+        expect(screen.getByText("Item 1 of 2")).toBeInTheDocument(),
+      );
+      expect(filterStrips()).toHaveLength(0);
+    });
+  });
+
+  describe("optional evaluators", () => {
+    // ev-2 (the rating) is optional here; ev-1 stays required.
+    const withOptionalRating = (overrides: Record<string, unknown> = {}) =>
+      jobResponse({
+        evaluators: [evaluators[0], { ...evaluators[1], is_optional: true }],
+        items: [items[0]],
+        ...overrides,
+      });
+
+    it("submits with the optional evaluator left blank and omits it from the request", async () => {
+      const user = setupUser();
+      fetchMock.mockResolvedValueOnce(jsonResponse(withOptionalRating()));
+      render(<AnnotationJobView token="tok" mode="public" />);
+      await waitFor(() =>
+        expect(screen.getByText("My Task")).toBeInTheDocument(),
+      );
+      expect(screen.getByText("Optional")).toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: "Correct" }));
+      const submitButton = screen.getByRole("button", {
+        name: "Mark as complete",
+      });
+      expect(submitButton).toBeEnabled();
+
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse({ saved: ["ev-1"], count: 1, status: "pending" }),
+      );
+      await user.click(submitButton);
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+      const body = JSON.parse(fetchMock.mock.calls[1][1].body);
+      expect(body.annotations).toEqual([
+        { evaluator_id: "ev-1", value: { value: true } },
+      ]);
+    });
+
+    it("still blocks submitting while a required evaluator is blank", async () => {
+      const user = setupUser();
+      fetchMock.mockResolvedValueOnce(jsonResponse(withOptionalRating()));
+      render(<AnnotationJobView token="tok" mode="public" />);
+      await waitFor(() =>
+        expect(screen.getByText("My Task")).toBeInTheDocument(),
+      );
+
+      const submitButton = screen.getByRole("button", {
+        name: "Mark as complete",
+      });
+      expect(submitButton).toBeDisabled();
+      expect(submitButton).toHaveAttribute(
+        "title",
+        "Judgements should be given for all required evaluators before submitting",
+      );
+
+      // Answering only the optional one does not unblock it.
+      await user.click(screen.getByRole("button", { name: "3" }));
+      expect(
+        screen.getByRole("button", { name: "Mark as complete" }),
+      ).toBeDisabled();
+    });
+
+    it("hides a skipped optional evaluator in the admin view but keeps a blank required one", async () => {
+      fetchMock.mockResolvedValue(
+        jsonResponse(withOptionalRating({ read_only: true })),
+      );
+      render(
+        <AnnotationJobView token="tok" mode="admin" fillViewport={false} />,
+      );
+      await waitFor(() =>
+        expect(screen.getByText("Correctness")).toBeInTheDocument(),
+      );
+      expect(screen.queryByText("Quality")).not.toBeInTheDocument();
+    });
+
+    it("still shows an optional evaluator the annotator did answer", async () => {
+      fetchMock.mockResolvedValue(
+        jsonResponse(
+          withOptionalRating({
+            read_only: true,
+            annotations: [
+              {
+                item_id: items[0].uuid,
+                evaluator_id: "ev-2",
+                value: { value: 3 },
+              },
+            ],
+          }),
+        ),
+      );
+      render(
+        <AnnotationJobView token="tok" mode="admin" fillViewport={false} />,
+      );
+      await waitFor(() =>
+        expect(screen.getByText("Correctness")).toBeInTheDocument(),
+      );
+      expect(screen.getByText("Quality")).toBeInTheDocument();
+    });
+
+    it("saves an optional answer added to a row that was already submitted", async () => {
+      const user = setupUser();
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse(
+          withOptionalRating({
+            items,
+            annotations: [
+              {
+                item_id: items[0].uuid,
+                evaluator_id: "ev-1",
+                value: { value: true },
+              },
+            ],
+          }),
+        ),
+      );
+      render(<AnnotationJobView token="tok" mode="public" />);
+      await waitFor(() =>
+        expect(screen.getByText("My Task")).toBeInTheDocument(),
+      );
+
+      // Item 1 is already saved with only its required evaluator answered,
+      // so the view opens on item 2. Go back to item 1, answer the optional
+      // evaluator there, and move on: that answer must be saved.
+      await user.click(screen.getAllByTitle(/^Item 1/)[0]);
+      await waitFor(() =>
+        expect(screen.getByText("Item 1 of 2")).toBeInTheDocument(),
+      );
+      await user.click(screen.getByRole("button", { name: "3" }));
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse({ saved: ["ev-1", "ev-2"], count: 2, status: "pending" }),
+      );
+      await user.click(screen.getAllByTitle(/^Item 2/)[0]);
+
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+      const body = JSON.parse(fetchMock.mock.calls[1][1].body);
+      expect(body.item_id).toBe(items[0].uuid);
+      expect(body.annotations).toContainEqual({
+        evaluator_id: "ev-2",
+        value: { value: 3 },
+      });
+    });
+
+    it("does not mark rows finished before anything is saved when every evaluator is optional", async () => {
+      fetchMock.mockResolvedValue(
+        jsonResponse(
+          jobResponse({
+            evaluators: evaluators.map((ev) => ({
+              ...ev,
+              is_optional: true,
+            })),
+            items: [items[0]],
+          }),
+        ),
+      );
+      render(<AnnotationJobView token="tok" mode="public" />);
+      await waitFor(() =>
+        expect(screen.getByText("My Task")).toBeInTheDocument(),
+      );
+      // "Update" is the label for a row already saved. Nothing is saved yet.
+      expect(
+        screen.queryByRole("button", { name: "Update" }),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  describe("comments and reasoning job settings", () => {
+    const singleItemJob = (job: Record<string, unknown> = {}) =>
+      jobResponse({
+        items: [items[0]],
+        job: { ...jobResponse().job, ...job },
+      });
+
+    it("keeps the comments box and the reasoning box when both settings are absent", async () => {
+      fetchMock.mockResolvedValue(jsonResponse(singleItemJob()));
+      render(<AnnotationJobView token="tok" mode="public" />);
+      await waitFor(() =>
+        expect(screen.getByText("My Task")).toBeInTheDocument(),
+      );
+      expect(
+        screen.getByPlaceholderText("Add any notes about this item"),
+      ).toBeInTheDocument();
+      expect(screen.getAllByPlaceholderText("Add your reasoning")).toHaveLength(
+        2,
+      );
+      expect(screen.getAllByText("Reasoning (optional)")).toHaveLength(2);
+    });
+
+    it("hides the comments box when the job has comments switched off", async () => {
+      fetchMock.mockResolvedValue(
+        jsonResponse(singleItemJob({ comments_enabled: false })),
+      );
+      render(<AnnotationJobView token="tok" mode="public" />);
+      await waitFor(() =>
+        expect(screen.getByText("My Task")).toBeInTheDocument(),
+      );
+      expect(
+        screen.queryByPlaceholderText("Add any notes about this item"),
+      ).not.toBeInTheDocument();
+      expect(screen.queryByText("Comments (optional)")).not.toBeInTheDocument();
+      // The reasoning boxes are untouched by this setting.
+      expect(screen.getAllByPlaceholderText("Add your reasoning")).toHaveLength(
+        2,
+      );
+    });
+
+    it("keeps the comments box when the job explicitly switches comments on", async () => {
+      fetchMock.mockResolvedValue(
+        jsonResponse(singleItemJob({ comments_enabled: true })),
+      );
+      render(<AnnotationJobView token="tok" mode="public" />);
+      await waitFor(() =>
+        expect(screen.getByText("My Task")).toBeInTheDocument(),
+      );
+      expect(
+        screen.getByPlaceholderText("Add any notes about this item"),
+      ).toBeInTheDocument();
+    });
+
+    it("hides the reasoning box when the job hides reasoning", async () => {
+      fetchMock.mockResolvedValue(
+        jsonResponse(singleItemJob({ reasoning_mode: "hidden" })),
+      );
+      render(<AnnotationJobView token="tok" mode="public" />);
+      await waitFor(() =>
+        expect(screen.getByText("My Task")).toBeInTheDocument(),
+      );
+      expect(
+        screen.queryByPlaceholderText("Add your reasoning"),
+      ).not.toBeInTheDocument();
+      // The comments box is untouched by this setting.
+      expect(
+        screen.getByPlaceholderText("Add any notes about this item"),
+      ).toBeInTheDocument();
+    });
+
+    it("marks the reasoning boxes as required when the job requires it", async () => {
+      fetchMock.mockResolvedValue(
+        jsonResponse(singleItemJob({ reasoning_mode: "required" })),
+      );
+      render(<AnnotationJobView token="tok" mode="public" />);
+      await waitFor(() =>
+        expect(screen.getByText("My Task")).toBeInTheDocument(),
+      );
+      expect(screen.getAllByPlaceholderText("Add your reasoning")).toHaveLength(
+        2,
+      );
+      expect(
+        screen.queryByText("Reasoning (optional)"),
+      ).not.toBeInTheDocument();
+    });
+
+    it("marks each empty reasoning box instead of only warning at the top", async () => {
+      const user = setupUser();
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse(singleItemJob({ reasoning_mode: "required" })),
+      );
+      render(<AnnotationJobView token="tok" mode="public" />);
+      await waitFor(() =>
+        expect(screen.getByText("My Task")).toBeInTheDocument(),
+      );
+
+      await user.click(screen.getByRole("button", { name: "Correct" }));
+      await user.click(screen.getByRole("button", { name: "3" }));
+      await user.click(
+        screen.getByRole("button", { name: "Mark as complete" }),
+      );
+
+      // Both boxes are marked, and nothing was sent.
+      expect(
+        screen.getAllByText("Add your reasoning for this score"),
+      ).toHaveLength(2);
+      screen
+        .getAllByPlaceholderText("Add your reasoning")
+        .forEach((box) => expect(box.className).toContain("border-red-500"));
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // Typing in one clears its own mark and leaves the other marked.
+      const boxes = screen.getAllByPlaceholderText("Add your reasoning");
+      await user.type(boxes[0], "It is right");
+      expect(
+        screen.getAllByText("Add your reasoning for this score"),
+      ).toHaveLength(1);
+      expect(boxes[0].className).not.toContain("border-red-500");
+
+      // Still refused while the second one is empty.
+      await user.click(
+        screen.getByRole("button", { name: "Mark as complete" }),
+      );
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      await user.type(
+        screen.getAllByPlaceholderText("Add your reasoning")[1],
+        "Reads well",
+      );
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse({ saved: ["ev-1", "ev-2"], count: 2, status: "pending" }),
+      );
+      await user.click(
+        screen.getByRole("button", { name: "Mark as complete" }),
+      );
+
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+      expect(
+        screen.queryByText("Add your reasoning for this score"),
+      ).not.toBeInTheDocument();
+      const body = JSON.parse(fetchMock.mock.calls[1][1].body);
+      expect(body.annotations).toEqual([
+        {
+          evaluator_id: "ev-1",
+          value: { value: true, reasoning: "It is right" },
+        },
+        { evaluator_id: "ev-2", value: { value: 3, reasoning: "Reads well" } },
+      ]);
+    });
+
+    it("offers to leave without saving when reasoning is missing", async () => {
+      const user = setupUser();
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse(
+          jobResponse({
+            job: { ...jobResponse().job, reasoning_mode: "required" },
+          }),
+        ),
+      );
+      render(<AnnotationJobView token="tok" mode="public" />);
+      await waitFor(() =>
+        expect(screen.getByText("Item 1 of 2")).toBeInTheDocument(),
+      );
+
+      await user.click(screen.getByRole("button", { name: "Correct" }));
+      await user.click(screen.getByRole("button", { name: "3" }));
+      await user.click(screen.getByRole("button", { name: "Next" }));
+
+      // The annotator is not trapped: they are told why and can move on.
+      expect(
+        screen.getByText(
+          "This sample cannot be saved yet because some labels still need reasoning. If you leave, your answers will not be saved.",
+        ),
+      ).toBeInTheDocument();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await user.click(
+        screen.getByRole("button", { name: "Leave without saving" }),
+      );
+      expect(screen.getByText("Item 2 of 2")).toBeInTheDocument();
+    });
+
+    it("does not demand reasoning for a label that arrived already answered", async () => {
+      const user = setupUser();
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse(
+          jobResponse({
+            items: [items[0]],
+            job: { ...jobResponse().job, reasoning_mode: "required" },
+            annotations: [
+              {
+                uuid: "a-1",
+                job_id: "job-1",
+                item_id: "item-1",
+                evaluator_id: "ev-1",
+                value: { value: true },
+                created_at: "2024-01-01T00:00:00Z",
+                updated_at: "2024-01-01T00:00:00Z",
+              },
+            ],
+          }),
+        ),
+      );
+      render(<AnnotationJobView token="tok" mode="public" />);
+      await waitFor(() =>
+        expect(screen.getByText("My Task")).toBeInTheDocument(),
+      );
+
+      // The annotator answers the remaining label and explains only that one.
+      await user.click(screen.getByRole("button", { name: "3" }));
+      await user.type(
+        screen.getAllByPlaceholderText("Add your reasoning")[1],
+        "Reads well",
+      );
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse({ saved: ["ev-1", "ev-2"], count: 2, status: "pending" }),
+      );
+      await user.click(
+        screen.getByRole("button", { name: "Mark as complete" }),
+      );
+
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+      expect(
+        screen.queryByText("Add your reasoning for this score"),
+      ).not.toBeInTheDocument();
+    });
+
+    it("skips a blank optional evaluator instead of demanding reasoning for it", async () => {
+      const user = setupUser();
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse(
+          jobResponse({
+            evaluators: [
+              evaluators[0],
+              { ...evaluators[1], is_optional: true },
+            ],
+            items: [items[0]],
+            job: { ...jobResponse().job, reasoning_mode: "required" },
+          }),
+        ),
+      );
+      render(<AnnotationJobView token="tok" mode="public" />);
+      await waitFor(() =>
+        expect(screen.getByText("My Task")).toBeInTheDocument(),
+      );
+
+      await user.click(screen.getByRole("button", { name: "Correct" }));
+      await user.type(
+        screen.getAllByPlaceholderText("Add your reasoning")[0],
+        "Because",
+      );
+
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse({ saved: ["ev-1"], count: 1, status: "pending" }),
+      );
+      await user.click(
+        screen.getByRole("button", { name: "Mark as complete" }),
+      );
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+      const body = JSON.parse(fetchMock.mock.calls[1][1].body);
+      expect(body.annotations).toEqual([
+        { evaluator_id: "ev-1", value: { value: true, reasoning: "Because" } },
+      ]);
+    });
+
+    it("still shows saved reasoning in the read-only view when reasoning is hidden", async () => {
+      fetchMock.mockResolvedValue(
+        jsonResponse(
+          jobResponse({
+            read_only: true,
+            items: [items[0]],
+            job: { ...jobResponse().job, reasoning_mode: "hidden" },
+            annotations: [
+              {
+                uuid: "a1",
+                job_id: "job-1",
+                item_id: "item-1",
+                evaluator_id: "ev-1",
+                value: { value: true, reasoning: "written earlier" },
+                created_at: "",
+                updated_at: "",
+              },
+            ],
+          }),
+        ),
+      );
+      render(
+        <AnnotationJobView token="tok" mode="admin" fillViewport={false} />,
+      );
+      await waitFor(() =>
+        expect(screen.getByText("Correctness")).toBeInTheDocument(),
+      );
+      expect(
+        screen.getByRole("button", { name: "See reasoning" }),
+      ).toBeInTheDocument();
+    });
+  });
+
   it("shows the item description when the payload has one", async () => {
     fetchMock.mockResolvedValue(
       jsonResponse(
@@ -804,6 +1627,146 @@ describe("AnnotationJobView", () => {
       ),
     );
     render(<AnnotationJobView token="tok" mode="public" />);
-    await waitFor(() => expect(screen.getByText("Some context")).toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.getByText("Some context")).toBeInTheDocument(),
+    );
+  });
+});
+
+describe("AnnotationJobView expected tool calls", () => {
+  let fetchMock: jest.Mock;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    fetchMock = jest.fn();
+    global.fetch = fetchMock as unknown as typeof fetch;
+  });
+
+  it("shows the expected tool call's name and arguments", async () => {
+    fetchMock.mockResolvedValue(
+      jsonResponse(
+        jobResponse({
+          items: [
+            {
+              ...items[0],
+              payload: {
+                ...items[0].payload,
+                expected_tool_calls: [
+                  {
+                    tool: "book_appointment",
+                    arguments: {
+                      city: { match_type: "exact", value: "Bengaluru" },
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      ),
+    );
+    render(<AnnotationJobView token="tok" mode="public" />);
+    await waitFor(() =>
+      expect(screen.getByText("Expected tool calls")).toBeInTheDocument(),
+    );
+    expect(screen.getByText("book_appointment")).toBeInTheDocument();
+    expect(screen.getByText("city")).toBeInTheDocument();
+    expect(screen.getByText("Bengaluru")).toBeInTheDocument();
+  });
+
+  it("shows no heading for an item without expected tool calls", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(jobResponse()));
+    render(<AnnotationJobView token="tok" mode="public" />);
+    await waitFor(() =>
+      expect(screen.getByText("Correctness")).toBeInTheDocument(),
+    );
+    expect(screen.queryByText("Expected tool calls")).not.toBeInTheDocument();
+  });
+});
+
+// A task can hold both kinds of row. Which evaluators a row is answered by
+// depends on the row, not on the task.
+describe("AnnotationJobView picks the evaluators per row", () => {
+  const TOOL_CALL_EVALUATOR = {
+    uuid: "ev-tool",
+    name: "Tool call correctness",
+    description: "Did the agent call the right tool",
+    evaluator_type: "tool-call",
+    output_type: "binary" as const,
+  };
+
+  const mixedJob = (over: Record<string, unknown> = {}) =>
+    jobResponse({
+      evaluators: [...evaluators, TOOL_CALL_EVALUATOR],
+      items: [
+        { ...items[0], is_tool_call: true },
+        { ...items[1], is_tool_call: false },
+      ],
+      ...over,
+    });
+
+  let fetchMock: jest.Mock;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    fetchMock = jest.fn();
+    global.fetch = fetchMock as unknown as typeof fetch;
+  });
+
+  it("shows only the tool call evaluator on a tool-call row", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(mixedJob()));
+    render(<AnnotationJobView token="tok" mode="public" />);
+    await waitFor(() =>
+      expect(screen.getByText("Tool call correctness")).toBeInTheDocument(),
+    );
+    expect(screen.queryByText("Correctness")).not.toBeInTheDocument();
+    expect(screen.queryByText("Quality")).not.toBeInTheDocument();
+  });
+
+  it("saves a tool-call row from its own evaluator alone", async () => {
+    // The save used to walk the task's whole evaluator list. On a tool-call
+    // row the AI judges had no answer, so it gave up and nothing was sent.
+    const user = setupUser();
+    fetchMock.mockResolvedValueOnce(jsonResponse(mixedJob()));
+    render(<AnnotationJobView token="tok" mode="public" />);
+    await waitFor(() =>
+      expect(screen.getByText("Tool call correctness")).toBeInTheDocument(),
+    );
+
+    await user.click(screen.getByRole("button", { name: "Correct" }));
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({ saved: [], count: 1, status: "in_progress" }),
+    );
+    await user.click(
+      screen.getByRole("button", { name: /Submit & Next|Mark as complete/ }),
+    );
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    const post = fetchMock.mock.calls.find(
+      ([url, opts]) =>
+        typeof url === "string" &&
+        url.endsWith("/annotations") &&
+        (opts as RequestInit | undefined)?.method === "POST",
+    );
+    expect(post).toBeTruthy();
+    const body = JSON.parse((post![1] as RequestInit).body as string);
+    expect(body.annotations).toHaveLength(1);
+    expect(body.annotations[0].evaluator_id).toBe("ev-tool");
+    expect(body.annotations[0].value.value).toBe(true);
+  });
+
+  it("hides the tool call evaluator on every other row", async () => {
+    const user = setupUser();
+    fetchMock.mockResolvedValue(jsonResponse(mixedJob()));
+    render(<AnnotationJobView token="tok" mode="public" />);
+    await waitFor(() =>
+      expect(screen.getByText("Tool call correctness")).toBeInTheDocument(),
+    );
+    await user.click(screen.getByRole("button", { name: "Next" }));
+    await waitFor(() =>
+      expect(screen.getByText("Correctness")).toBeInTheDocument(),
+    );
+    expect(screen.getByText("Quality")).toBeInTheDocument();
+    expect(screen.queryByText("Tool call correctness")).not.toBeInTheDocument();
   });
 });

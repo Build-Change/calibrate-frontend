@@ -12,6 +12,7 @@ import {
   formatPercent,
   formatRating,
 } from "@/lib/llmMetrics";
+import { isUnanswered } from "./testTypes";
 
 export type BenchmarkEvaluatorSummaryBinary = {
   metric_key: string;
@@ -40,13 +41,13 @@ export type BenchmarkEvaluatorSummaryRating = {
 };
 
 export type BenchmarkEvaluatorSummaryEntry =
-  | BenchmarkEvaluatorSummaryBinary
-  | BenchmarkEvaluatorSummaryRating;
+  BenchmarkEvaluatorSummaryBinary | BenchmarkEvaluatorSummaryRating;
 
 /** Minimal per-test shape needed to derive the tool-call pass-rate split. */
 export type BenchmarkToolCallTestLike = {
   passed?: boolean | null;
-  error?: string;
+  /** True when the test produced no answer, so it was never judged. */
+  unanswered?: boolean;
   test_case?: { evaluation?: { type?: string } | null } | null;
 };
 
@@ -56,13 +57,43 @@ export type BenchmarkModelLike = {
   /** Per-test results, used to derive the tool-call pass-rate column/chart.
    * Optional — older callers / payloads may omit it. */
   test_results?: BenchmarkToolCallTestLike[] | null;
+  /** How many tests this model was given. Used to say how far a stopped run
+   * got. Optional — older payloads may omit it. */
+  total_tests?: number | null;
 };
 
 /**
+ * How many of a model's tests produced no answer, and how many it was given.
+ * The backend's leaderboard row counts a test that never answered as a
+ * failure, so the pass rate on screen is worked out from these instead.
+ */
+export function benchmarkAnsweredPassFail(model: BenchmarkModelLike): {
+  passed: number;
+  answered: number;
+  unanswered: number;
+} | null {
+  const results = model.test_results;
+  if (!results || results.length === 0) return null;
+  let passed = 0;
+  let answered = 0;
+  let unanswered = 0;
+  for (const tr of results) {
+    if (isUnanswered(tr)) {
+      unanswered++;
+      continue;
+    }
+    if (tr.passed === null || tr.passed === undefined) continue;
+    answered++;
+    if (tr.passed) passed++;
+  }
+  return { passed, answered, unanswered };
+}
+
+/**
  * Pass/total for the tool-call subset of a model's tests. A test counts toward
- * the total only when it's a tool-call test that finished scoring (not errored,
- * not still running). Returns `{passed: 0, total: 0}` when the model has no
- * tool-call tests or no `test_results`.
+ * the total only when it's a tool-call test that finished scoring (it answered,
+ * and it is not still running). Returns `{passed: 0, total: 0}` when the model
+ * has no tool-call tests or no `test_results`.
  */
 export function benchmarkToolCallPassFail(model: BenchmarkModelLike): {
   passed: number;
@@ -72,7 +103,7 @@ export function benchmarkToolCallPassFail(model: BenchmarkModelLike): {
   let total = 0;
   for (const tr of model.test_results ?? []) {
     if (tr.test_case?.evaluation?.type !== "tool_call") continue;
-    if (tr.error) continue;
+    if (isUnanswered(tr)) continue;
     if (tr.passed === null || tr.passed === undefined) continue;
     total++;
     if (tr.passed) passed++;
@@ -154,13 +185,14 @@ export function benchmarkRatingEvaluatorCaption(
 /** Stable column key per evaluator metric (matches row keys). */
 export function benchmarkEvaluatorColumnKey(metric_key: string): string {
   const safe =
-    metric_key.replace(/[^a-zA-Z0-9]+/g, "_").replace(/^_|_$/g, "") ||
-    "metric";
+    metric_key.replace(/[^a-zA-Z0-9]+/g, "_").replace(/^_|_$/g, "") || "metric";
   return `ev_${safe}`;
 }
 
 /** Collect ordered metric keys from first-seen order across models. */
-export function benchmarkMetricKeyOrder(models: BenchmarkModelLike[]): string[] {
+export function benchmarkMetricKeyOrder(
+  models: BenchmarkModelLike[],
+): string[] {
   const keys: string[] = [];
   const seen = new Set<string>();
   for (const m of models) {
@@ -179,7 +211,9 @@ function firstEntryForMetric(
   metric_key: string,
 ): BenchmarkEvaluatorSummaryEntry | undefined {
   for (const m of models) {
-    const found = (m.evaluator_summary ?? []).find((e) => e.metric_key === metric_key);
+    const found = (m.evaluator_summary ?? []).find(
+      (e) => e.metric_key === metric_key,
+    );
     if (found) return found;
   }
   return undefined;
@@ -279,7 +313,10 @@ export function buildBenchmarkCombinedLeaderboardPayload(
 
   if (!showOverallPassRate && evaluators.length === 0) return null;
 
-  const modelsOrdered = orderedCanonicalModels(leaderboardSummary, modelResults);
+  const modelsOrdered = orderedCanonicalModels(
+    leaderboardSummary,
+    modelResults,
+  );
   const rows: Record<string, unknown>[] = [];
   let showToolCallPassRate = false;
   let showLatency = false;
@@ -295,10 +332,23 @@ export function buildBenchmarkCombinedLeaderboardPayload(
     const row: Record<string, unknown> = { model };
 
     if (lbRow) {
-      row.passed = lbRow.passed;
-      row.total = lbRow.total;
-      const pr = parseFloat(lbRow.pass_rate);
-      row.pass_rate = Number.isFinite(pr) ? pr : undefined;
+      // The backend counts a test that never answered as a failure. Work the
+      // pass rate out from the cases instead, so it covers only the tests the
+      // model actually answered, and matches the single-run summary.
+      const answered = mr ? benchmarkAnsweredPassFail(mr) : null;
+      if (answered && answered.unanswered > 0) {
+        row.passed = String(answered.passed);
+        row.total = String(answered.answered);
+        row.pass_rate =
+          answered.answered > 0
+            ? (answered.passed / answered.answered) * 100
+            : undefined;
+      } else {
+        row.passed = lbRow.passed;
+        row.total = lbRow.total;
+        const pr = parseFloat(lbRow.pass_rate);
+        row.pass_rate = Number.isFinite(pr) ? pr : undefined;
+      }
       // p50 is the new headline latency; fall back to the legacy mean column
       // for runs generated before the percentile switch.
       const latency = toFiniteNumber(lbRow.latency_p50 ?? lbRow.latency_ms);

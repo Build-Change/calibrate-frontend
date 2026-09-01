@@ -21,8 +21,17 @@ import {
   type BenchmarkModelResult,
 } from "./eval-details";
 import { buildBenchmarkCombinedLeaderboardPayload } from "@/lib/benchmarkEvaluatorSummary";
-import { StatusBadge, RerunIconButton } from "@/components/ui";
+import {
+  StatusBadge,
+  RerunIconButton,
+  ResultTabs,
+  StopRunButton,
+  RunStateMark,
+} from "@/components/ui";
 import { getDefaultHeaders } from "@/lib/api";
+import { abortRunOrNotify } from "@/lib/testRunApi";
+import { modelComparisonName, isRunStopped } from "@/lib/testTypes";
+import { EditableRunName } from "@/components/EditableRunName";
 import { POLLING_INTERVAL_MS } from "@/constants/polling";
 import { useHideFloatingButton } from "@/components/AppLayout";
 import { ShareButton } from "@/components/ShareButton";
@@ -34,6 +43,7 @@ import {
 import { useLabellingSelection } from "@/components/human-labelling/useLabellingSelection";
 import { buildBenchmarkCsv } from "@/lib/exportTestResults";
 import { useAccessToken } from "@/hooks";
+import { overEvalLimit } from "@/lib/evalLimit";
 import {
   fetchDefaultLLMNextReplyEvaluator,
   type DefaultEvaluatorSummary,
@@ -59,6 +69,8 @@ type BenchmarkStatusResponse = {
   error?: string;
   is_public?: boolean;
   share_token?: string | null;
+  /** True when someone stopped the run before it finished. */
+  aborted?: boolean;
 };
 
 type BenchmarkResultsDialogProps = {
@@ -67,8 +79,14 @@ type BenchmarkResultsDialogProps = {
   onGoBack?: () => void; // Called when user wants to go back to model selection on error
   agentUuid: string;
   agentName: string;
+  /** The tests to run. Empty means every test linked to the agent, which is
+   *  what the backend does with no uuids. */
   testUuids: string[];
   testNames: string[];
+  /** How many tests the run covers, for the progress numbers before the first
+   *  result arrives. Needed when `testNames` is empty because the run covers
+   *  every linked test. Defaults to the number of names. */
+  totalTests?: number;
   models: string[];
   taskId?: string; // If provided, view existing benchmark results instead of starting new
   onBenchmarkCreated?: (taskId: string) => void; // Called when a new benchmark is created
@@ -81,6 +99,9 @@ type BenchmarkResultsDialogProps = {
     testUuids: string[],
     testNames: string[],
   ) => void;
+  /** Called after the run is renamed, with the name as it now reads, so the
+   * list behind this window shows it too. */
+  onRenamed?: (name: string) => void;
 };
 
 export function BenchmarkResultsDialog({
@@ -91,10 +112,12 @@ export function BenchmarkResultsDialog({
   agentName,
   testUuids,
   testNames,
+  totalTests,
   models,
   taskId,
   onBenchmarkCreated,
   onRerun,
+  onRenamed,
 }: BenchmarkResultsDialogProps) {
   // Hide the floating "Talk to Us" button when this dialog is open
   useHideFloatingButton(isOpen);
@@ -133,6 +156,9 @@ export function BenchmarkResultsDialog({
   // The test uuids this benchmark executed, from the status response. Drives
   // the rerun subset; empty on legacy benchmarks that predate the snapshot.
   const [runTestUuids, setRunTestUuids] = useState<string[]>([]);
+  // Someone stopped this run before it finished. The results already collected
+  // are kept; the models and tests not reached were never run.
+  const [wasStopped, setWasStopped] = useState(false);
   const [addToTaskOpen, setAddToTaskOpen] = useState(false);
   const {
     selected: labellingSelectedKeys,
@@ -239,6 +265,7 @@ export function BenchmarkResultsDialog({
         setLeaderboardSummary(undefined);
         setRunEvaluators([]);
         setRunTestUuids([]);
+        setWasStopped(false);
         setError(null);
         setExpandedProviders(new Set(models.length > 0 ? [models[0]] : []));
         setSelectedTest(null);
@@ -247,6 +274,9 @@ export function BenchmarkResultsDialog({
         setActiveTab("outputs");
         setIsPublic(false);
         setShareToken(null);
+        // Cleared with the rest, or the run opened next reads the previous
+        // run's name until its first reply lands.
+        setRunName(null);
         setCurrentTaskId(taskId ?? null);
 
         if (taskId) {
@@ -325,6 +355,24 @@ export function BenchmarkResultsDialog({
     });
   }, [isOpen, models, modelResults]);
 
+  // Stop a run that is still going, then read it back so the window shows the
+  // stopped state at once. The poll that follows sees a finished run and stops
+  // polling on its own.
+  const stopBenchmark = async () => {
+    const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL;
+    if (!currentTaskId) return;
+    if (!backendUrl) {
+      toast.error("Cannot stop the run: the backend URL is not configured.");
+      return;
+    }
+    const stopped = await abortRunOrNotify(
+      backendUrl,
+      backendAccessToken,
+      currentTaskId,
+    );
+    if (stopped) await pollBenchmarkStatus(currentTaskId, backendUrl);
+  };
+
   const pollBenchmarkStatus = async (taskId: string, backendUrl: string) => {
     try {
       const response = await fetch(
@@ -343,6 +391,7 @@ export function BenchmarkResultsDialog({
 
       // Update task status for display
       setTaskStatus(result.status);
+      setWasStopped(isRunStopped(result));
 
       // Capture name and share state from backend
       if (result.name) setRunName(result.name);
@@ -428,6 +477,21 @@ export function BenchmarkResultsDialog({
       return;
     }
 
+    // Every test is run once per model, so the work is tests times models.
+    // Over the limit, the toast says so and we hand the user back to the model
+    // picker (or close, when there is no picker to go back to).
+    if (
+      await overEvalLimit(
+        backendAccessToken,
+        testUuids.length * models.length,
+        "tests",
+      )
+    ) {
+      setIsInitialLoading(false);
+      (onGoBack ?? onClose)();
+      return;
+    }
+
     try {
       const response = await fetch(
         `${backendUrl}/agent-tests/agent/${agentUuid}/benchmark`,
@@ -505,7 +569,7 @@ export function BenchmarkResultsDialog({
         model,
         success: null,
         message: "",
-        total_tests: testNames.length,
+        total_tests: totalTests ?? testNames.length,
         passed: null,
         failed: null,
         test_results: null,
@@ -522,7 +586,7 @@ export function BenchmarkResultsDialog({
             model,
             success: null,
             message: "",
-            total_tests: testNames.length,
+            total_tests: totalTests ?? testNames.length,
             passed: null,
             failed: null,
             test_results: null,
@@ -565,20 +629,26 @@ export function BenchmarkResultsDialog({
   const hasLabellingEligibleTests = modelResults.some((mr) =>
     (mr.test_results ?? []).some((tr) => isLabellingEligibleRaw(tr)),
   );
+  // The row checkboxes exist only to feed the "Submit for labelling" button,
+  // so they appear exactly when it does — never on a benchmark with nothing
+  // that can be labelled.
+  const showLabelling =
+    isDone && !error && hasAnyResults && hasLabellingEligibleTests;
 
   // Config for a rerun. When viewing a past benchmark the props are empty, so
   // fall back to what the loaded results carry: models from the model rows, the
   // executed test uuids from the run, and test names from the first model row.
   const rerunModels =
-    models.length > 0 ? models : modelResults.map((m) => m.model).filter(Boolean);
+    models.length > 0
+      ? models
+      : modelResults.map((m) => m.model).filter(Boolean);
   const rerunTestUuids = testUuids.length > 0 ? testUuids : runTestUuids;
   const rerunTestNames =
     testNames.length > 0
       ? testNames
       : (
-          modelResults.find(
-            (m) => m.test_results && m.test_results.length > 0,
-          )?.test_results ?? []
+          modelResults.find((m) => m.test_results && m.test_results.length > 0)
+            ?.test_results ?? []
         ).map((tr) => tr.name ?? "");
   // Direct rerun wins over the go-back-to-picker fallback when available. It
   // needs the executed test uuids to reproduce the run's subset — a benchmark
@@ -598,9 +668,26 @@ export function BenchmarkResultsDialog({
         <div className="relative flex items-center justify-between px-4 md:px-6 py-3 md:py-4">
           <div className="min-w-0">
             <div className="flex items-center gap-2 md:gap-3 min-w-0">
-              <h2 className="text-base md:text-lg font-semibold text-foreground truncate">
-                {runName ?? "Benchmark"}
-              </h2>
+              {isDone && !isInitialLoading && (
+                <RunStateMark
+                  state={wasStopped ? "stopped" : error ? "error" : "finished"}
+                />
+              )}
+              {currentTaskId ? (
+                <EditableRunName
+                  taskId={currentTaskId}
+                  type="llm-benchmark"
+                  name={runName}
+                  onRenamed={(name) => {
+                    setRunName(name);
+                    onRenamed?.(name);
+                  }}
+                />
+              ) : (
+                <h2 className="text-base md:text-lg font-semibold text-foreground truncate">
+                  {modelComparisonName(runName)}
+                </h2>
+              )}
               {showRerunButton && handleRerunClick && (
                 <RerunIconButton
                   onClick={handleRerunClick}
@@ -609,6 +696,9 @@ export function BenchmarkResultsDialog({
               )}
               {!isDone && !isInitialLoading && (
                 <StatusBadge status={taskStatus} showSpinner />
+              )}
+              {!isDone && !isInitialLoading && currentTaskId && (
+                <StopRunButton onStop={stopBenchmark} className="shrink-0" />
               )}
             </div>
             <p className="text-xs text-muted-foreground truncate">
@@ -631,7 +721,7 @@ export function BenchmarkResultsDialog({
             {isDone && !error && hasAnyResults && (
               <div className="hidden md:block">
                 <ExportResultsButton
-                  filename={`${runName ?? "benchmark"}-${agentName}`}
+                  filename={`${modelComparisonName(runName)}-${agentName}`}
                   getRows={() =>
                     buildBenchmarkCsv(
                       modelResults.flatMap((m) =>
@@ -664,43 +754,25 @@ export function BenchmarkResultsDialog({
               </div>
             )}
             {/* Submit for labelling — only shown when benchmark is done */}
-            {isDone &&
-              !error &&
-              hasAnyResults &&
-              hasLabellingEligibleTests &&
-              currentTaskId && (
-                <button
-                  onClick={() => {
-                    if (activeTab !== "outputs") {
-                      setActiveTab("outputs");
-                    }
-                    if (labellingSelectedKeys.size === 0) {
-                      toast.error(
-                        "Select one or more tests to submit for labelling",
-                      );
-                      return;
-                    }
-                    const hasEligibleSelected = modelResults.some((mr) =>
-                      (mr.test_results ?? []).some(
-                        (tr, index) =>
-                          labellingSelectedKeys.has(
-                            benchmarkLabellingKey(mr.model, index),
-                          ) && isLabellingEligibleRaw(tr),
-                      ),
+            {showLabelling && currentTaskId && (
+              <button
+                onClick={() => {
+                  if (activeTab !== "outputs") {
+                    setActiveTab("outputs");
+                  }
+                  if (labellingSelectedKeys.size === 0) {
+                    toast.error(
+                      "Select one or more tests to submit for labelling",
                     );
-                    if (!hasEligibleSelected) {
-                      toast.error(
-                        "Tool-call tests can't be submitted for labelling",
-                      );
-                      return;
-                    }
-                    setAddToTaskOpen(true);
-                  }}
-                  className="hidden md:flex items-center gap-2 h-8 px-2 md:px-3 rounded-lg text-xs md:text-sm font-medium border cursor-pointer transition-colors bg-rose-500/14 border-rose-500/45 text-rose-950 dark:text-rose-100 hover:bg-rose-500/26 dark:hover:bg-rose-500/20"
-                >
-                  Submit for labelling
-                </button>
-              )}
+                    return;
+                  }
+                  setAddToTaskOpen(true);
+                }}
+                className="hidden md:flex items-center gap-2 h-8 px-2 md:px-3 rounded-lg text-xs md:text-sm font-medium border cursor-pointer transition-colors bg-rose-500/14 border-rose-500/45 text-rose-950 dark:text-rose-100 hover:bg-rose-500/26 dark:hover:bg-rose-500/20"
+              >
+                Submit for labelling
+              </button>
+            )}
             <button
               onClick={onClose}
               className="flex items-center justify-center w-8 h-8 rounded-md hover:bg-muted transition-colors cursor-pointer"
@@ -775,48 +847,17 @@ export function BenchmarkResultsDialog({
         {!isInitialLoading && !error && isDone && (
           <div className="border-b border-border -mx-4 md:mx-0 px-4 md:px-6 pt-2 overflow-x-auto hide-scrollbar">
             <div className="flex gap-3 md:gap-4 lg:gap-6">
-              <button
-                onClick={() => setActiveTab("leaderboard")}
-                className={`pb-3 px-1 text-sm md:text-base font-medium border-b-2 transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
-                  activeTab === "leaderboard"
-                    ? "border-foreground text-foreground"
-                    : "border-transparent text-muted-foreground hover:text-foreground"
-                }`}
-              >
-                Leaderboard
-              </button>
-              {showTopPicks && (
-                <button
-                  onClick={() => setActiveTab("top-picks")}
-                  className={`pb-3 px-1 text-sm md:text-base font-medium border-b-2 transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
-                    activeTab === "top-picks"
-                      ? "border-foreground text-foreground"
-                      : "border-transparent text-muted-foreground hover:text-foreground"
-                  }`}
-                >
-                  Model selection
-                </button>
-              )}
-              <button
-                onClick={() => setActiveTab("outputs")}
-                className={`pb-3 px-1 text-sm md:text-base font-medium border-b-2 transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
-                  activeTab === "outputs"
-                    ? "border-foreground text-foreground"
-                    : "border-transparent text-muted-foreground hover:text-foreground"
-                }`}
-              >
-                Outputs
-              </button>
-              <button
-                onClick={() => setActiveTab("about")}
-                className={`pb-3 px-1 text-sm md:text-base font-medium border-b-2 transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
-                  activeTab === "about"
-                    ? "border-foreground text-foreground"
-                    : "border-transparent text-muted-foreground hover:text-foreground"
-                }`}
-              >
-                About
-              </button>
+              <ResultTabs
+                tabs={[
+                  "leaderboard",
+                  ...(showTopPicks ? (["top-picks"] as const) : []),
+                  "outputs",
+                  "about",
+                ]}
+                activeTab={activeTab}
+                onChange={setActiveTab}
+                size="window"
+              />
             </div>
           </div>
         )}
@@ -832,6 +873,8 @@ export function BenchmarkResultsDialog({
                   modelResults={modelResults}
                   filename={`benchmark-leaderboard-${agentName.replace(/[^a-zA-Z0-9_-]/g, "_")}`}
                   benchmarkScoreLabel={benchmarkScoreLabel}
+                  onReviewUnanswered={() => setActiveTab("outputs")}
+                  runStopped={wasStopped}
                 />
               </div>
             )}
@@ -869,6 +912,7 @@ export function BenchmarkResultsDialog({
             {/* Outputs Tab - Show during progress and when outputs tab is active when done */}
             {(!isDone || activeTab === "outputs") && (
               <BenchmarkOutputsPanel
+                runStopped={wasStopped}
                 modelResults={providersToDisplay}
                 expandedModels={expandedProviders}
                 onToggleModel={toggleProvider}
@@ -885,11 +929,15 @@ export function BenchmarkResultsDialog({
                   runEvaluators.map((e) => [e.uuid, e]),
                 )}
                 legacyDefaultEvaluator={defaultNextReplyEvaluator}
-                labellingSelection={isDone ? labellingSelectedKeys : undefined}
-                onToggleLabellingSelection={
-                  isDone ? toggleLabellingSelection : undefined
+                labellingSelection={
+                  showLabelling ? labellingSelectedKeys : undefined
                 }
-                onLabellingBulkToggle={isDone ? toggleLabellingBulk : undefined}
+                onToggleLabellingSelection={
+                  showLabelling ? toggleLabellingSelection : undefined
+                }
+                onLabellingBulkToggle={
+                  showLabelling ? toggleLabellingBulk : undefined
+                }
               />
             )}
           </div>

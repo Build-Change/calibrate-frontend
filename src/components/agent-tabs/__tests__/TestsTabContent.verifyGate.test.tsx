@@ -6,6 +6,9 @@ const AGENT_UUID = "agent-1";
 
 jest.mock("../../../hooks", () => ({
   useAccessToken: () => "test-token",
+  usePageSize: () => [50, jest.fn()],
+  useAgentTests: jest.requireActual("../../../hooks/useAgentTests")
+    .useAgentTests,
   useMaxRowsPerEval: () => 100,
   useDialogUrlParam: () => ({ setParam: jest.fn() }),
 }));
@@ -72,7 +75,15 @@ const agentTest = {
 };
 
 function jsonResponse(data: unknown, ok = true, status = 200) {
-  return { ok, status, json: async () => data };
+  return {
+    ok,
+    status,
+    // `apiClient` (used by the paged agent-tests fetch) reads the content
+    // type and the raw text, not just `json()`.
+    headers: new Headers({ "content-type": "application/json" }),
+    json: async () => data,
+    text: async () => JSON.stringify(data),
+  };
 }
 
 let runPosts = 0;
@@ -121,6 +132,7 @@ describe("TestsTabContent verify-before-run gate", () => {
 
     await waitFor(() => expect(runAllButton()).toBeInTheDocument());
     await user.click(runAllButton());
+    await user.click(screen.getByRole("button", { name: "Start the run" }));
 
     // No run was started; the window is shown instead.
     expect(runPosts).toBe(0);
@@ -144,6 +156,7 @@ describe("TestsTabContent verify-before-run gate", () => {
 
     await waitFor(() => expect(runAllButton()).toBeInTheDocument());
     await user.click(runAllButton());
+    await user.click(screen.getByRole("button", { name: "Start the run" }));
     await user.click(screen.getByRole("button", { name: "pass-verify" }));
 
     expect(onConnectionVerified).toHaveBeenCalledTimes(1);
@@ -168,6 +181,7 @@ describe("TestsTabContent verify-before-run gate", () => {
 
     await waitFor(() => expect(runAllButton()).toBeInTheDocument());
     await user.click(runAllButton());
+    await user.click(screen.getByRole("button", { name: "Start the run" }));
     await user.click(screen.getByRole("button", { name: "go-settings" }));
 
     expect(onGoToConnectionSettings).toHaveBeenCalledTimes(1);
@@ -187,6 +201,7 @@ describe("TestsTabContent verify-before-run gate", () => {
 
     await waitFor(() => expect(runAllButton()).toBeInTheDocument());
     await user.click(runAllButton());
+    await user.click(screen.getByRole("button", { name: "Start the run" }));
 
     expect(await screen.findByTestId("test-runner")).toHaveTextContent(
       "runner:task-99",

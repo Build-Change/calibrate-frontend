@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { apiClient } from "@/lib/api";
 import { Tooltip } from "@/components/Tooltip";
+import { DialogNavHeader } from "@/components/ui";
+import { useDialogNavKeys } from "@/hooks";
 import { MultiSelectPicker, type PickerItem } from "@/components/MultiSelectPicker";
 import { type Item } from "@/components/human-labelling/AnnotationJobView";
 import {
@@ -84,6 +86,8 @@ export type ItemCommentEntry = {
 type TaskEvaluatorDef = {
   uuid: string;
   description?: string | null;
+  /** Annotators may leave this evaluator blank. */
+  is_optional?: boolean;
   output_type?: "binary" | "rating" | null;
   scale_min?: number | boolean | null;
   scale_max?: number | boolean | null;
@@ -190,37 +194,7 @@ export function ItemDetailDialog({
     setSummary(null);
   }, [taskUuid, itemUuid]);
 
-  // Close on Escape; navigate with arrow keys.
-  useEffect(() => {
-    if (!isOpen) return;
-    const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        onClose();
-        return;
-      }
-      const target = e.target as HTMLElement | null;
-      if (target) {
-        const tag = target.tagName;
-        if (
-          tag === "INPUT" ||
-          tag === "TEXTAREA" ||
-          tag === "SELECT" ||
-          target.isContentEditable
-        ) {
-          return;
-        }
-      }
-      if (e.key === "ArrowLeft" && hasPrev && onPrev) {
-        e.preventDefault();
-        onPrev();
-      } else if (e.key === "ArrowRight" && hasNext && onNext) {
-        e.preventDefault();
-        onNext();
-      }
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [isOpen, onClose, hasPrev, hasNext, onPrev, onNext]);
+  useDialogNavKeys({ isOpen, onClose, hasPrev, onPrev, hasNext, onNext });
 
   const evaluatorVariables = useMemo(
     () => (item ? extractEvaluatorVariables(item.payload) : {}),
@@ -329,6 +303,7 @@ export function ItemDetailDialog({
       evaluator_id: string;
       evaluator_version_id?: string;
       name?: string;
+      is_optional?: boolean;
     }[] = [];
     const seenEvKey = new Set<string>();
     const runs: EvaluatorRunRow[] = [];
@@ -340,7 +315,18 @@ export function ItemDetailDialog({
     // so different versions of the same evaluator render their own labels.
     const jobEvaluators: JobEvaluator[] = [];
 
+    // The same rule the labelling form uses: a tool-call item is answered by
+    // the tool call evaluator alone, every other item by everything else.
+    // Without this the item view showed columns for evaluators the annotator
+    // was never asked about, always empty.
+    const isToolCallItem = item.is_tool_call === true;
+    const evaluatorApplies = (evaluatorId: string) =>
+      (summaryEvaluatorByUuid.get(evaluatorId)?.evaluator_type ===
+        "tool-call") ===
+      isToolCallItem;
+
     for (const row of summary.rows) {
+      if (!evaluatorApplies(row.evaluator_id)) continue;
       const human_annotations: HumanAnnotation[] = [];
       for (const [annUuid, ann] of Object.entries(row.annotations ?? {})) {
         if (!ann || ann.value === null || ann.value === undefined) continue;
@@ -387,6 +373,7 @@ export function ItemDetailDialog({
           evaluator_id: row.evaluator_id,
           evaluator_version_id: row.evaluator_version_id ?? undefined,
           name: evName,
+          is_optional: taskEv?.is_optional,
         });
       }
       if (
@@ -552,69 +539,19 @@ export function ItemDetailDialog({
               {itemTitle(item)}
             </h2>
           </div>
-          {(onPrev || onNext) && (
-            <div className="hidden md:flex absolute left-1/2 -translate-x-1/2 items-center gap-2 pointer-events-none">
-              <div className="pointer-events-auto">
-                <Tooltip position="bottom" content="Previous item">
-                  <button
-                    type="button"
-                    onClick={onPrev}
-                    disabled={!hasPrev}
-                    aria-label="Previous item"
-                    className="flex items-center justify-center w-8 h-8 rounded-md border border-border hover:bg-muted transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-                  >
-                    <svg
-                      className="w-4 h-4"
-                      fill="none"
-                      viewBox="0 0 24 24"
-                      stroke="currentColor"
-                      strokeWidth={2}
-                    >
-                      <path
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        d="M15 19l-7-7 7-7"
-                      />
-                    </svg>
-                  </button>
-                </Tooltip>
-              </div>
-              {position && position.total > 0 ? (
-                <span className="text-xs text-muted-foreground tabular-nums min-w-[4rem] text-center">
-                  {position.index + 1} of {position.total}
-                </span>
-              ) : (
-                <span className="min-w-[4rem]" />
-              )}
-              <div className="pointer-events-auto">
-                <Tooltip position="bottom" content="Next item">
-                  <button
-                    type="button"
-                    onClick={onNext}
-                    disabled={!hasNext}
-                    aria-label="Next item"
-                    className="flex items-center justify-center w-8 h-8 rounded-md border border-border hover:bg-muted transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-                  >
-                    <svg
-                      className="w-4 h-4"
-                      fill="none"
-                      viewBox="0 0 24 24"
-                      stroke="currentColor"
-                      strokeWidth={2}
-                    >
-                      <path
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        d="M9 5l7 7-7 7"
-                      />
-                    </svg>
-                  </button>
-                </Tooltip>
-              </div>
-            </div>
-          )}
-          <div className="flex items-center gap-2 shrink-0">
-            {loading && summary && (
+          <DialogNavHeader
+            noun="item"
+            onPrev={onPrev}
+            onNext={onNext}
+            hasPrev={hasPrev}
+            hasNext={hasNext}
+            position={position}
+          />
+          {/* min-h-11 keeps the header the same height while an item loads and
+              its controls are absent, so paging does not move the title and
+              the previous/next arrows up and down. */}
+          <div className="min-h-11 flex items-center gap-2 shrink-0">
+            {loading && (
               <svg
                 className="w-4 h-4 animate-spin text-muted-foreground"
                 fill="none"
@@ -637,9 +574,9 @@ export function ItemDetailDialog({
               </svg>
             )}
             {!loading && !error && summary && !hasAnyLabel && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-medium border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400">
+              <span className="h-11 px-4 inline-flex items-center gap-1.5 rounded-xl text-sm font-medium border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400">
                 <svg
-                  className="w-3.5 h-3.5"
+                  className="w-3.5 h-3.5 shrink-0"
                   fill="none"
                   viewBox="0 0 24 24"
                   stroke="currentColor"
@@ -682,7 +619,7 @@ export function ItemDetailDialog({
               >
                 {liveOnly ? (
                   <svg
-                    className="w-3.5 h-3.5"
+                    className="w-3.5 h-3.5 shrink-0"
                     fill="none"
                     viewBox="0 0 24 24"
                     stroke="currentColor"
@@ -696,9 +633,11 @@ export function ItemDetailDialog({
                   </svg>
                 ) : (
                   <span
-                    className="inline-block w-1.5 h-1.5 rounded-full bg-muted-foreground"
+                    className="w-3.5 h-3.5 shrink-0 inline-flex items-center justify-center"
                     aria-hidden
-                  />
+                  >
+                    <span className="w-1.5 h-1.5 rounded-full bg-muted-foreground" />
+                  </span>
                 )}
                 Live versions only
               </button>

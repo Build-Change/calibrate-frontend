@@ -10,10 +10,21 @@ export {
   NotFoundState,
   ResourceState,
 } from "./LoadingState";
-export { BackHeader } from "./BackHeader";
+export { Breadcrumbs, type Crumb } from "./Breadcrumbs";
 export { StatusBadge } from "./StatusBadge";
 export { NestedContainer } from "./NestedContainer";
 export { RetryIcon } from "./RetryIcon";
 export { DeleteIconButton } from "./DeleteIconButton";
 export { DuplicateIconButton } from "./DuplicateIconButton";
 export { RerunIconButton } from "./RerunIconButton";
+export { StopRunButton } from "./StopRunButton";
+export { StoppedRunPill } from "./StoppedRunPill";
+export { RunStateMark } from "./RunStateMark";
+export { PageSizeSelect } from "./PageSizeSelect";
+export { ServerPaginatedListBar } from "./ServerPaginatedListBar";
+export { DialogNavHeader } from "./DialogNavHeader";
+export { CopyCodeButton } from "./CopyCodeButton";
+export { SegmentedFilter, type SegmentedFilterOption } from "./SegmentedFilter";
+export { ConfirmDialog } from "./ConfirmDialog";
+export { RenameDialog } from "./RenameDialog";
+export { ResultTabs, RESULT_TAB_LABELS, type ResultTabId } from "./ResultTabs";

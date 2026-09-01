@@ -60,6 +60,9 @@ jest.mock("../EvaluatorRunDetailView", () => {
         <span data-testid="pane-evaluators-count">
           {Array.isArray(props.evaluators) ? props.evaluators.length : 0}
         </span>
+        <span data-testid="pane-evaluators">
+          {JSON.stringify(props.evaluators)}
+        </span>
         <span data-testid="pane-runs-count">
           {Array.isArray(props.runs) ? props.runs.length : 0}
         </span>
@@ -128,6 +131,86 @@ function baseSummary(overrides: Record<string, unknown> = {}) {
   };
 }
 
+
+// The same rule the labelling form uses: a tool-call item is answered by the
+// tool call evaluator alone, every other item by everything else.
+describe("ItemDetailDialog picks the evaluators per item", () => {
+  const row = (evaluatorId: string, versionId: string) => ({
+    item_id: "item-1",
+    payload: null,
+    evaluator_id: evaluatorId,
+    evaluator_version_id: versionId,
+    evaluator_value: true,
+    evaluator_reasoning: "",
+    human_agreement: null,
+    evaluator_agreement: null,
+    annotations: {},
+  });
+
+  const withToolCall = () =>
+    baseSummary({
+      evaluators: [
+        {
+          uuid: "ev-1",
+          name: "Correctness",
+          output_type: "binary",
+          run_count: 1,
+          versions: [{ uuid: "v1", version_number: 1, is_live: true }],
+        },
+        {
+          uuid: "ev-tool",
+          name: "Tool call correctness",
+          evaluator_type: "tool-call",
+          output_type: "binary",
+          run_count: 0,
+          versions: [{ uuid: "vt", version_number: 1, is_live: true }],
+        },
+      ],
+      rows: [row("ev-1", "v1"), row("ev-tool", "vt")],
+    });
+
+  const paneEvaluatorIds = () =>
+    (
+      JSON.parse(screen.getByTestId("pane-evaluators").textContent!) as {
+        evaluator_id: string;
+      }[]
+    ).map((e) => e.evaluator_id);
+
+  it("shows only the tool call evaluator on a tool-call item", async () => {
+    apiClientMock.mockResolvedValue(withToolCall());
+    render(
+      <ItemDetailDialog
+        isOpen
+        onClose={jest.fn()}
+        task={task}
+        item={{ ...item, is_tool_call: true }}
+        accessToken="tok"
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("pane-evaluators")).toBeInTheDocument(),
+    );
+    expect(paneEvaluatorIds()).toEqual(["ev-tool"]);
+  });
+
+  it("hides the tool call evaluator on every other item", async () => {
+    apiClientMock.mockResolvedValue(withToolCall());
+    render(
+      <ItemDetailDialog
+        isOpen
+        onClose={jest.fn()}
+        task={task}
+        item={item}
+        accessToken="tok"
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("pane-evaluators")).toBeInTheDocument(),
+    );
+    expect(paneEvaluatorIds()).toEqual(["ev-1"]);
+  });
+});
+
 describe("ItemDetailDialog", () => {
   beforeEach(() => {
     jest.clearAllMocks();
@@ -168,6 +251,37 @@ describe("ItemDetailDialog", () => {
       expect(screen.getByTestId("item-detail-pane")).toBeInTheDocument(),
     );
     expect(screen.getByText("My Item")).toBeInTheDocument();
+  });
+
+  it("passes the task's optional evaluator flag through to the pane", async () => {
+    apiClientMock.mockResolvedValue(baseSummary());
+    render(
+      <ItemDetailDialog
+        isOpen
+        onClose={jest.fn()}
+        task={{
+          ...task,
+          evaluators: [
+            { uuid: "ev-1", output_type: "binary", is_optional: true },
+          ],
+        }}
+        item={item}
+        accessToken="tok"
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("item-detail-pane")).toBeInTheDocument(),
+    );
+    expect(
+      JSON.parse(screen.getByTestId("pane-evaluators").textContent ?? "[]"),
+    ).toEqual([
+      {
+        evaluator_id: "ev-1",
+        evaluator_version_id: "v1",
+        name: "Correctness",
+        is_optional: true,
+      },
+    ]);
   });
 
   it("falls back to 'Item' when the payload has no name", async () => {
@@ -249,6 +363,27 @@ describe("ItemDetailDialog", () => {
     );
     await waitFor(() =>
       expect(screen.getByText("No labels yet")).toBeInTheDocument(),
+    );
+  });
+
+  it("keeps a spinner in the header while the next item loads", async () => {
+    let release: (value: unknown) => void = () => {};
+    apiClientMock.mockImplementation(
+      () => new Promise((resolve) => (release = resolve)),
+    );
+    render(
+      <ItemDetailDialog
+        isOpen
+        onClose={jest.fn()}
+        task={task}
+        item={item}
+        accessToken="tok"
+      />,
+    );
+    expect(await screen.findByLabelText("Refreshing")).toBeInTheDocument();
+    release(baseSummary());
+    await waitFor(() =>
+      expect(screen.queryByLabelText("Refreshing")).not.toBeInTheDocument(),
     );
   });
 
@@ -439,6 +574,29 @@ describe("ItemDetailDialog", () => {
     await setupUser().keyboard("{ArrowRight}");
     expect(onPrev).not.toHaveBeenCalled();
     expect(onNext).not.toHaveBeenCalled();
+  });
+
+  it("hides Previous/Next when there is only one item to page through", async () => {
+    apiClientMock.mockResolvedValue(baseSummary());
+    render(
+      <ItemDetailDialog
+        isOpen
+        onClose={jest.fn()}
+        task={task}
+        item={item}
+        accessToken="tok"
+        onPrev={jest.fn()}
+        onNext={jest.fn()}
+        hasPrev={false}
+        hasNext={false}
+        position={{ index: 0, total: 1 }}
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("item-detail-pane")).toBeInTheDocument(),
+    );
+    expect(screen.queryByLabelText("Previous item")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Next item")).not.toBeInTheDocument();
   });
 
   it("resets the live-versions toggle and annotator filter when the dialog closes then reopens", async () => {

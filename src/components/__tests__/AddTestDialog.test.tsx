@@ -11,8 +11,9 @@ class MockResizeObserver {
 }
 
 beforeAll(() => {
-  (global as unknown as { ResizeObserver: typeof MockResizeObserver }).ResizeObserver =
-    MockResizeObserver;
+  (
+    global as unknown as { ResizeObserver: typeof MockResizeObserver }
+  ).ResizeObserver = MockResizeObserver;
   Element.prototype.scrollIntoView = jest.fn();
 });
 
@@ -20,15 +21,64 @@ beforeAll(() => {
 // preview). Stub it with a couple of buttons so tests can deterministically
 // drive "select an inbuilt tool" / "select a custom tool" without depending
 // on its internal search/filter logic.
+// Making an evaluator is its own multi-step journey with its own tests; here
+// only the handing back of the created one matters.
+jest.mock("../evaluators/CreateEvaluatorFlow", () => ({
+  __esModule: true,
+  CreateEvaluatorFlow: ({
+    open,
+    onCreated,
+    useCaseTypes,
+  }: {
+    open: boolean;
+    onCreated: (evaluator: unknown) => void;
+    useCaseTypes?: string[];
+  }) =>
+    open ? (
+      <div data-testid="create-evaluator-flow">
+        <span data-testid="create-evaluator-types">
+          {(useCaseTypes ?? []).join(",")}
+        </span>
+        <button
+          type="button"
+          onClick={() =>
+            onCreated({
+              uuid: "ev-made",
+              name: "Made just now",
+              description: null,
+              slug: null,
+              is_default: false,
+              evaluator_type: "llm",
+              live_version: { variables: [] },
+            })
+          }
+        >
+          finish creating
+        </button>
+      </div>
+    ) : null,
+}));
+
 jest.mock("../ToolPicker", () => ({
   __esModule: true,
-  ToolPicker: ({ onSelectInbuiltTool, onSelectCustomTool, availableTools }: any) => (
+  ToolPicker: ({
+    onSelectInbuiltTool,
+    onSelectCustomTool,
+    availableTools,
+  }: any) => (
     <div data-testid="tool-picker">
-      <button type="button" onClick={() => onSelectInbuiltTool("end_call", "End conversation")}>
+      <button
+        type="button"
+        onClick={() => onSelectInbuiltTool("end_call", "End conversation")}
+      >
         Pick inbuilt tool
       </button>
       {availableTools.map((t: any) => (
-        <button key={t.uuid} type="button" onClick={() => onSelectCustomTool(t)}>
+        <button
+          key={t.uuid}
+          type="button"
+          onClick={() => onSelectCustomTool(t)}
+        >
           Pick {t.name}
         </button>
       ))}
@@ -39,6 +89,42 @@ jest.mock("../ToolPicker", () => ({
 jest.mock("../../lib/reportError", () => ({
   __esModule: true,
   reportError: jest.fn(),
+}));
+
+// CreateToolFlow is separately tested. Stubbed to a button that reports the
+// tool it "created" and the full list, the same shape the real flow reports.
+// AddTestDialog mounts it twice (the "Tools to test" header, and "Agent tool
+// call" in the conversation history's add-message menu) as two unconditional
+// sibling instances, so every render pass calls this mock exactly twice in
+// the same JSX order — slot 0 is always the "Tools to test" instance, slot 1
+// the conversation one.
+let createToolFlowSlots: [any, any] = [null, null];
+let createToolFlowSlotCounter = 0;
+jest.mock("../tools/CreateToolFlow", () => ({
+  __esModule: true,
+  CreateToolFlow: (props: any) => {
+    createToolFlowSlots[createToolFlowSlotCounter % 2] = props;
+    createToolFlowSlotCounter++;
+    return props.isOpen ? (
+      <button
+        type="button"
+        onClick={() =>
+          props.onCreated(
+            { uuid: "tool-new", name: "get_forecast", config: {} },
+            [...props.knownTools, { uuid: "tool-new", name: "get_forecast", config: {} }],
+          )
+        }
+      >
+        Finish creating tool
+      </button>
+    ) : null;
+  },
+}));
+
+const attachToolsToAgentMock = jest.fn();
+jest.mock("../../lib/agentTools", () => ({
+  __esModule: true,
+  attachToolsToAgent: (...args: unknown[]) => attachToolsToAgentMock(...args),
 }));
 
 const WEATHER_TOOL = {
@@ -89,7 +175,11 @@ const TONE_EVALUATOR = {
 
 function mockFetchImpl(
   tools: any[] = [WEATHER_TOOL],
-  evaluators: any[] = [CORRECTNESS_EVALUATOR, CONVERSATION_EVALUATOR, TONE_EVALUATOR],
+  evaluators: any[] = [
+    CORRECTNESS_EVALUATOR,
+    CONVERSATION_EVALUATOR,
+    TONE_EVALUATOR,
+  ],
 ) {
   return jest.fn((url: string) => {
     if (url.includes("/evaluators")) {
@@ -110,7 +200,9 @@ function mockFetchImpl(
   }) as unknown as typeof fetch;
 }
 
-function baseProps(overrides: Partial<Parameters<typeof AddTestDialog>[0]> = {}) {
+function baseProps(
+  overrides: Partial<Parameters<typeof AddTestDialog>[0]> = {},
+) {
   return {
     isOpen: true,
     onClose: jest.fn(),
@@ -132,6 +224,10 @@ beforeEach(() => {
   process.env.NEXT_PUBLIC_BACKEND_URL = "http://127.0.0.1:8000";
   localStorage.setItem("access_token", "test-token");
   (global as any).fetch = mockFetchImpl();
+  createToolFlowSlots = [null, null];
+  createToolFlowSlotCounter = 0;
+  attachToolsToAgentMock.mockReset();
+  attachToolsToAgentMock.mockResolvedValue(undefined);
 });
 
 afterEach(() => {
@@ -139,6 +235,17 @@ afterEach(() => {
   localStorage.clear();
   jest.restoreAllMocks();
 });
+
+// Pick a type on the intro picker and confirm it: tapping the option opens a
+// preview of what that test type looks like, and Next is what actually
+// enters the full editor.
+async function pickTestType(
+  user: ReturnType<typeof setupUser>,
+  title: string,
+) {
+  await user.click(screen.getByText(title));
+  await user.click(screen.getByRole("button", { name: "Next" }));
+}
 
 // Drive a controlled `testName` prop from a stateful wrapper so typing in the
 // name field is reflected back into the dialog, mirroring how the real
@@ -161,16 +268,26 @@ function ControlledDialog(props: any) {
 
 describe("AddTestDialog", () => {
   it("renders nothing when closed", () => {
-    const { container } = render(<AddTestDialog {...baseProps({ isOpen: false })} />);
+    const { container } = render(
+      <AddTestDialog {...baseProps({ isOpen: false })} />,
+    );
     expect(container).toBeEmptyDOMElement();
   });
 
-  it("shows the create-phase type intro picker with three test types", async () => {
+  it("offers next reply and tool call on the create-phase type intro picker", async () => {
     render(<AddTestDialog {...baseProps()} />);
     expect(screen.getByText("Create a test")).toBeInTheDocument();
-    expect(screen.getByText("Next reply test")).toBeInTheDocument();
-    expect(screen.getByText("Tool call test")).toBeInTheDocument();
-    expect(screen.getByText("Conversation test")).toBeInTheDocument();
+    expect(
+      screen.getByText("Does the agent give the right reply?"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Does the agent use the right tool?"),
+    ).toBeInTheDocument();
+  });
+
+  it("does not offer the conversation type when creating a test", async () => {
+    render(<AddTestDialog {...baseProps()} />);
+    expect(screen.queryByText("Conversation test")).not.toBeInTheDocument();
   });
 
   it("closes from the intro picker via the X button without a discard prompt", async () => {
@@ -186,15 +303,22 @@ describe("AddTestDialog", () => {
     const user = setupUser();
     const onClose = jest.fn();
     const { container } = render(<AddTestDialog {...baseProps({ onClose })} />);
-    const backdrop = container.querySelector(".absolute.inset-0.bg-black\\/50") as HTMLElement;
+    const backdrop = container.querySelector(
+      ".absolute.inset-0.bg-black\\/50",
+    ) as HTMLElement;
     await user.click(backdrop);
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("enters the full editor after picking Next reply test", async () => {
+  it("shows a preview, then enters the full editor once Create is confirmed", async () => {
     const user = setupUser();
     render(<AddTestDialog {...baseProps()} />);
-    await user.click(screen.getByText("Next reply test"));
+    await user.click(screen.getByText("Does the agent give the right reply?"));
+    // Preview shown, editor not entered yet.
+    expect(screen.getByText("Conversation history")).toBeInTheDocument();
+    expect(screen.queryByText("Test name")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Next" }));
     expect(screen.getByText("Test name")).toBeInTheDocument();
     expect(screen.getByText("Evaluators")).toBeInTheDocument();
   });
@@ -237,15 +361,20 @@ describe("AddTestDialog", () => {
         })}
       />,
     );
-    expect(screen.getByText("Next reply test")).toBeInTheDocument();
-    // Compact type-switcher boxes ("Tool call", "Conversation" buttons) are
-    // only rendered in create mode; editing shows a static header instead.
-    expect(screen.queryByRole("button", { name: "Tool call" })).not.toBeInTheDocument();
+    // Straight into the editor: no intro picker, and no way to switch the
+    // type (no type header or switcher exists in the editor at all).
+    expect(screen.queryByText("Create a test")).not.toBeInTheDocument();
+    expect(screen.getByText("Test name")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Tool call" }),
+    ).not.toBeInTheDocument();
   });
 
   it("shows the loading spinner instead of the form while isLoading", () => {
     const { container } = render(
-      <AddTestDialog {...baseProps({ initialTab: "next-reply", isLoading: true })} />,
+      <AddTestDialog
+        {...baseProps({ initialTab: "next-reply", isLoading: true })}
+      />,
     );
     expect(container.querySelector(".animate-spin")).toBeInTheDocument();
     expect(screen.queryByText("Test name")).not.toBeInTheDocument();
@@ -254,7 +383,10 @@ describe("AddTestDialog", () => {
   it("renders the createError message in the footer", () => {
     render(
       <AddTestDialog
-        {...baseProps({ initialTab: "next-reply", createError: "Name already exists" })}
+        {...baseProps({
+          initialTab: "next-reply",
+          createError: "Name already exists",
+        })}
       />,
     );
     expect(screen.getByText("Name already exists")).toBeInTheDocument();
@@ -263,7 +395,10 @@ describe("AddTestDialog", () => {
   it("renders the nameError message next to the name input", () => {
     render(
       <AddTestDialog
-        {...baseProps({ initialTab: "next-reply", nameError: "Duplicate name" })}
+        {...baseProps({
+          initialTab: "next-reply",
+          nameError: "Duplicate name",
+        })}
       />,
     );
     expect(screen.getByText("Duplicate name")).toBeInTheDocument();
@@ -272,7 +407,9 @@ describe("AddTestDialog", () => {
   describe("next-reply tab", () => {
     it("auto-attaches the default correctness evaluator once evaluators load", async () => {
       render(<AddTestDialog {...baseProps({ initialTab: "next-reply" })} />);
-      await waitFor(() => expect(screen.getByText("Correctness")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("Correctness")).toBeInTheDocument(),
+      );
     });
 
     it("auto-attaches the org default correctness fork via source_default_slug", async () => {
@@ -291,7 +428,9 @@ describe("AddTestDialog", () => {
         [forkCorrectness, TONE_EVALUATOR, CONVERSATION_EVALUATOR],
       );
       render(<AddTestDialog {...baseProps({ initialTab: "next-reply" })} />);
-      await waitFor(() => expect(screen.getByText("Correctness")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("Correctness")).toBeInTheDocument(),
+      );
     });
 
     it("splits the evaluator picker into Default and My evaluators sections", async () => {
@@ -307,11 +446,18 @@ describe("AddTestDialog", () => {
       };
       global.fetch = mockFetchImpl(
         [WEATHER_TOOL],
-        [CORRECTNESS_EVALUATOR, defaultTone, TONE_EVALUATOR, CONVERSATION_EVALUATOR],
+        [
+          CORRECTNESS_EVALUATOR,
+          defaultTone,
+          TONE_EVALUATOR,
+          CONVERSATION_EVALUATOR,
+        ],
       );
       const user = setupUser();
       render(<AddTestDialog {...baseProps({ initialTab: "next-reply" })} />);
-      await waitFor(() => expect(screen.getByText("Correctness")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("Correctness")).toBeInTheDocument(),
+      );
 
       await user.click(screen.getByRole("button", { name: "Add evaluator" }));
       expect(screen.getByText("Default")).toBeInTheDocument();
@@ -323,21 +469,35 @@ describe("AddTestDialog", () => {
     it("blocks submission and shows validation errors when name/messages/criteria are empty", async () => {
       const user = setupUser();
       const onSubmit = jest.fn();
-      render(<ControlledDialog {...baseProps({ initialTab: "next-reply", onSubmit })} />);
-      await waitFor(() => expect(screen.getByText("Correctness")).toBeInTheDocument());
+      render(
+        <ControlledDialog
+          {...baseProps({ initialTab: "next-reply", onSubmit })}
+        />,
+      );
+      await waitFor(() =>
+        expect(screen.getByText("Correctness")).toBeInTheDocument(),
+      );
 
       await user.click(screen.getByRole("button", { name: "Create" }));
 
       expect(onSubmit).not.toHaveBeenCalled();
       expect(screen.getByText("Test name cannot be empty")).toBeInTheDocument();
-      expect(screen.getAllByText("Message cannot be empty").length).toBeGreaterThan(0);
+      expect(
+        screen.getAllByText("Message cannot be empty").length,
+      ).toBeGreaterThan(0);
     });
 
     it("submits a fully-filled next-reply test with the built config and evaluator payload", async () => {
       const user = setupUser();
       const onSubmit = jest.fn();
-      render(<ControlledDialog {...baseProps({ initialTab: "next-reply", onSubmit })} />);
-      await waitFor(() => expect(screen.getByText("Correctness")).toBeInTheDocument());
+      render(
+        <ControlledDialog
+          {...baseProps({ initialTab: "next-reply", onSubmit })}
+        />,
+      );
+      await waitFor(() =>
+        expect(screen.getByText("Correctness")).toBeInTheDocument(),
+      );
 
       await user.type(screen.getByPlaceholderText("Your test name"), "My test");
 
@@ -347,7 +507,9 @@ describe("AddTestDialog", () => {
       await user.type(textareas[1], "Hello!");
       await user.type(textareas[2], "How are you?");
 
-      const criteriaInput = screen.getByPlaceholderText("Enter value for {{criteria}}");
+      const criteriaInput = screen.getByPlaceholderText(
+        "Enter value for {{criteria}}",
+      );
       await user.type(criteriaInput, "Reply is polite");
 
       await user.click(screen.getByRole("button", { name: "Create" }));
@@ -356,9 +518,15 @@ describe("AddTestDialog", () => {
       const [config, evaluators] = onSubmit.mock.calls[0];
       expect(config.evaluation.type).toBe("response");
       expect(config.history).toHaveLength(3);
-      expect(config.history[0]).toMatchObject({ role: "user", content: "Hi there" });
+      expect(config.history[0]).toMatchObject({
+        role: "user",
+        content: "Hi there",
+      });
       expect(evaluators).toEqual([
-        { evaluator_uuid: "eval-correctness", variable_values: { criteria: "Reply is polite" } },
+        {
+          evaluator_uuid: "eval-correctness",
+          variable_values: { criteria: "Reply is polite" },
+        },
       ]);
     });
 
@@ -430,9 +598,7 @@ describe("AddTestDialog", () => {
     });
 
     it("hides the custom-inputs section when the agent has no custom fields", () => {
-      render(
-        <AddTestDialog {...baseProps({ initialTab: "next-reply" })} />,
-      );
+      render(<AddTestDialog {...baseProps({ initialTab: "next-reply" })} />);
       expect(screen.queryByText("Custom inputs")).not.toBeInTheDocument();
     });
 
@@ -497,7 +663,9 @@ describe("AddTestDialog", () => {
     it("adds and removes a user message via the Add message dropdown", async () => {
       const user = setupUser();
       render(<AddTestDialog {...baseProps({ initialTab: "next-reply" })} />);
-      await waitFor(() => expect(screen.getByText("Correctness")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("Correctness")).toBeInTheDocument(),
+      );
 
       let textareas = document.querySelectorAll("textarea[data-msg-id]");
       expect(textareas.length).toBe(3);
@@ -518,7 +686,9 @@ describe("AddTestDialog", () => {
     it("adds an inbuilt tool call message via the Add message dropdown", async () => {
       const user = setupUser();
       render(<AddTestDialog {...baseProps({ initialTab: "next-reply" })} />);
-      await waitFor(() => expect(screen.getByText("Correctness")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("Correctness")).toBeInTheDocument(),
+      );
 
       await user.click(screen.getByTitle("Add message"));
       await user.click(screen.getByText("Agent tool call"));
@@ -529,19 +699,81 @@ describe("AddTestDialog", () => {
       expect(screen.queryByText("Tool response")).not.toBeInTheDocument();
     });
 
+    it("offers Create tool from the Add message dropdown, separate from Agent tool call's own picker", async () => {
+      const user = setupUser();
+      render(<AddTestDialog {...baseProps({ initialTab: "next-reply" })} />);
+      await waitFor(() =>
+        expect(screen.getByText("Correctness")).toBeInTheDocument(),
+      );
+
+      await user.click(screen.getByTitle("Add message"));
+      expect(createToolFlowSlots[1]?.isOpen).not.toBe(true);
+      await user.click(screen.getByText("Create tool"));
+      expect(createToolFlowSlots[1].isOpen).toBe(true);
+      // The other CreateToolFlow instance (Tools to test) is untouched.
+      expect(createToolFlowSlots[0]?.isOpen).not.toBe(true);
+    });
+
+    it("adds a freshly created tool straight into the conversation as a tool call", async () => {
+      const user = setupUser();
+      render(<AddTestDialog {...baseProps({ initialTab: "next-reply" })} />);
+      await waitFor(() =>
+        expect(screen.getByText("Correctness")).toBeInTheDocument(),
+      );
+
+      await user.click(screen.getByTitle("Add message"));
+      await user.click(screen.getByText("Create tool"));
+      await user.click(screen.getByText("Finish creating tool"));
+
+      expect(screen.getByText("get_forecast")).toBeInTheDocument();
+      expect(attachToolsToAgentMock).not.toHaveBeenCalled();
+    });
+
+    it("also attaches the freshly created conversation tool call to the agent when scoped to one", async () => {
+      const user = setupUser();
+      render(
+        <AddTestDialog
+          {...baseProps({ initialTab: "next-reply", agentUuid: "agent-42" })}
+        />,
+      );
+      await waitFor(() =>
+        expect(screen.getByText("Correctness")).toBeInTheDocument(),
+      );
+
+      await user.click(screen.getByTitle("Add message"));
+      await user.click(screen.getByText("Create tool"));
+      await user.click(screen.getByText("Finish creating tool"));
+
+      expect(screen.getByText("get_forecast")).toBeInTheDocument();
+      await waitFor(() =>
+        expect(attachToolsToAgentMock).toHaveBeenCalledWith(
+          "agent-42",
+          ["tool-new"],
+          "test-token",
+        ),
+      );
+    });
+
     it("opens the evaluator picker, excludes conversation-type evaluators, searches, and attaches a match", async () => {
       const user = setupUser();
       render(<AddTestDialog {...baseProps({ initialTab: "next-reply" })} />);
-      await waitFor(() => expect(screen.getByText("Correctness")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("Correctness")).toBeInTheDocument(),
+      );
 
       await user.click(screen.getByRole("button", { name: "Add evaluator" }));
       // Only "llm"-type evaluators are offered on the next-reply tab; the
       // conversation-type evaluator must not appear, and the already-attached
       // Correctness evaluator isn't offered again.
-      expect(screen.queryByText("Conversation quality")).not.toBeInTheDocument();
+      expect(
+        screen.queryByText("Conversation quality"),
+      ).not.toBeInTheDocument();
       expect(screen.getByText("Tone check")).toBeInTheDocument();
 
-      await user.type(screen.getByPlaceholderText("Search evaluators"), "nonexistent");
+      await user.type(
+        screen.getByPlaceholderText("Search evaluators"),
+        "nonexistent",
+      );
       expect(screen.getByText(/No evaluators match/)).toBeInTheDocument();
 
       await user.clear(screen.getByPlaceholderText("Search evaluators"));
@@ -551,32 +783,146 @@ describe("AddTestDialog", () => {
 
       // The picker closes and the evaluator is now attached (appears outside
       // the picker, as a card with its own remove control).
-      expect(screen.queryByPlaceholderText("Search evaluators")).not.toBeInTheDocument();
+      expect(
+        screen.queryByPlaceholderText("Search evaluators"),
+      ).not.toBeInTheDocument();
+    });
+
+    it("makes an evaluator from the picker and attaches it to the test", async () => {
+      const user = setupUser();
+      render(<AddTestDialog {...baseProps({ initialTab: "next-reply" })} />);
+      await waitFor(() =>
+        expect(screen.getByText("Correctness")).toBeInTheDocument(),
+      );
+
+      await user.click(screen.getByRole("button", { name: "Add evaluator" }));
+      await user.click(
+        screen.getByRole("button", { name: "Create evaluator" }),
+      );
+
+      // The picker closes behind the flow, which is offered the kind this tab
+      // needs so it can skip asking what the evaluator is for.
+      expect(
+        screen.queryByPlaceholderText("Search evaluators"),
+      ).not.toBeInTheDocument();
+      expect(screen.getByTestId("create-evaluator-types")).toHaveTextContent(
+        "llm",
+      );
+
+      await user.click(screen.getByRole("button", { name: "finish creating" }));
+
+      // The new evaluator is on the test straight away.
+      expect(screen.getByText("Made just now")).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "Remove Made just now" }),
+      ).toBeInTheDocument();
     });
 
     it("removes an attached evaluator", async () => {
       const user = setupUser();
       render(<AddTestDialog {...baseProps({ initialTab: "next-reply" })} />);
-      await waitFor(() => expect(screen.getByText("Correctness")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("Correctness")).toBeInTheDocument(),
+      );
 
       await user.click(screen.getByRole("button", { name: "Add evaluator" }));
       await user.click(screen.getByRole("checkbox", { name: /Tone check/i }));
       await user.click(screen.getByRole("button", { name: "Add (1)" }));
       expect(screen.getByText("Tone check")).toBeInTheDocument();
 
-      await user.click(screen.getByRole("button", { name: "Remove Tone check" }));
+      await user.click(
+        screen.getByRole("button", { name: "Remove Tone check" }),
+      );
       expect(screen.queryByText("Tone check")).not.toBeInTheDocument();
+    });
+
+    it("opens how the evaluator judges when its name is clicked, both attached and in the picker", async () => {
+      // The list endpoint the rest of this file mocks carries no prompt
+      // text; the preview asks for the evaluator on its own.
+      (global.fetch as jest.Mock).mockImplementation((url: string) => {
+        if (url.includes("/evaluators/eval-correctness")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              uuid: "eval-correctness",
+              name: "Correctness",
+              live_version_index: 0,
+              versions: [
+                {
+                  uuid: "v1",
+                  version_number: 1,
+                  judge_model: "google/gemini-2.5-flash",
+                  system_prompt: "Judge whether the reply is correct.",
+                  output_config: null,
+                  variables: null,
+                },
+              ],
+            }),
+          });
+        }
+        if (url.includes("/evaluators")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              items: [CORRECTNESS_EVALUATOR, TONE_EVALUATOR],
+              total: 2,
+            }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => [WEATHER_TOOL],
+        });
+      });
+
+      const user = setupUser();
+      render(<AddTestDialog {...baseProps({ initialTab: "next-reply" })} />);
+      await waitFor(() =>
+        expect(screen.getByText("Correctness")).toBeInTheDocument(),
+      );
+
+      // Clicking the name on the attached card opens its prompt.
+      await user.click(
+        screen.getByRole("button", { name: /^Correctness/ }),
+      );
+      expect(
+        screen.getByRole("heading", { name: "Correctness" }),
+      ).toBeInTheDocument();
+      expect(
+        await screen.findByText("Judge whether the reply is correct."),
+      ).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Close preview" }));
+      expect(
+        screen.queryByRole("heading", { name: "Correctness" }),
+      ).not.toBeInTheDocument();
+
+      // Clicking a name in the "Add evaluator" dropdown opens its prompt
+      // without ticking its checkbox.
+      await user.click(screen.getByRole("button", { name: "Add evaluator" }));
+      await user.click(screen.getByRole("button", { name: /^Tone check/ }));
+      expect(
+        screen.getByRole("heading", { name: "Tone check" }),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole("checkbox", { name: /Tone check/i }),
+      ).not.toBeChecked();
     });
   });
 
   describe("conversation tab", () => {
-    it("switches to the conversation tab and offers the conversation-type evaluator only", async () => {
+    it("offers the conversation-type evaluator only on an existing conversation test", async () => {
       const user = setupUser();
-      render(<AddTestDialog {...baseProps()} />);
-      await user.click(screen.getByText("Conversation test"));
+      // The type can no longer be picked when creating, so an existing
+      // conversation test opens straight onto its own tab.
+      render(<AddTestDialog {...baseProps({ initialTab: "conversation" })} />);
 
       await waitFor(() =>
-        expect(screen.getByRole("button", { name: "Add evaluator" })).toBeEnabled(),
+        expect(
+          screen.getByRole("button", { name: "Add evaluator" }),
+        ).toBeEnabled(),
       );
       await user.click(screen.getByRole("button", { name: "Add evaluator" }));
       expect(screen.getByText("Conversation quality")).toBeInTheDocument();
@@ -585,7 +931,10 @@ describe("AddTestDialog", () => {
     it("shows six default messages ending on an agent-allowed transcript when allowAgentLastMessage", () => {
       render(
         <AddTestDialog
-          {...baseProps({ initialTab: "conversation", allowAgentLastMessage: true })}
+          {...baseProps({
+            initialTab: "conversation",
+            allowAgentLastMessage: true,
+          })}
         />,
       );
       const textareas = document.querySelectorAll("textarea[data-msg-id]");
@@ -597,20 +946,32 @@ describe("AddTestDialog", () => {
     it("blocks submission when name is empty and no tools are selected", async () => {
       const user = setupUser();
       const onSubmit = jest.fn();
-      render(<AddTestDialog {...baseProps({ initialTab: "tool-invocation", onSubmit })} />);
+      render(
+        <AddTestDialog
+          {...baseProps({ initialTab: "tool-invocation", onSubmit })}
+        />,
+      );
 
       await user.click(screen.getByRole("button", { name: "Create" }));
       expect(onSubmit).not.toHaveBeenCalled();
-      expect(screen.getByRole("button", { name: "Add tool" })).toHaveClass("border-red-500");
+      expect(screen.getByRole("button", { name: "Add tool" })).toHaveClass(
+        "border-red-500/40",
+      );
     });
 
     it("adds a custom tool with a schema, fills required params, and submits", async () => {
       const user = setupUser();
       const onSubmit = jest.fn();
-      render(<ControlledDialog {...baseProps({ initialTab: "tool-invocation", onSubmit })} />);
+      render(
+        <ControlledDialog
+          {...baseProps({ initialTab: "tool-invocation", onSubmit })}
+        />,
+      );
 
       await user.click(screen.getByRole("button", { name: "Add tool" }));
-      await waitFor(() => expect(screen.getByText("Pick get_weather")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("Pick get_weather")).toBeInTheDocument(),
+      );
       await user.click(screen.getByText("Pick get_weather"));
 
       expect(screen.getByText("get_weather")).toBeInTheDocument();
@@ -619,8 +980,14 @@ describe("AddTestDialog", () => {
       expect(screen.getByText("city")).toBeInTheDocument();
       expect(screen.getByRole("button", { name: /days/ })).toBeInTheDocument();
 
-      await user.type(screen.getByPlaceholderText("Your test name"), "Weather test");
-      await user.type(screen.getByPlaceholderText("Expected value"), "Bangalore");
+      await user.type(
+        screen.getByPlaceholderText("Your test name"),
+        "Weather test",
+      );
+      await user.type(
+        screen.getByPlaceholderText("Expected value"),
+        "Bangalore",
+      );
 
       // The conversation-history messages (right column) are validated on
       // submit too, regardless of tab.
@@ -645,10 +1012,14 @@ describe("AddTestDialog", () => {
 
     it("adds back an optional parameter chip and removes it again", async () => {
       const user = setupUser();
-      render(<AddTestDialog {...baseProps({ initialTab: "tool-invocation" })} />);
+      render(
+        <AddTestDialog {...baseProps({ initialTab: "tool-invocation" })} />,
+      );
 
       await user.click(screen.getByRole("button", { name: "Add tool" }));
-      await waitFor(() => expect(screen.getByText("Pick get_weather")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("Pick get_weather")).toBeInTheDocument(),
+      );
       await user.click(screen.getByText("Pick get_weather"));
 
       await user.click(screen.getByRole("button", { name: /days/ }));
@@ -661,10 +1032,14 @@ describe("AddTestDialog", () => {
 
     it("toggles Accept any parameter values and hides the expected-parameters section", async () => {
       const user = setupUser();
-      render(<AddTestDialog {...baseProps({ initialTab: "tool-invocation" })} />);
+      render(
+        <AddTestDialog {...baseProps({ initialTab: "tool-invocation" })} />,
+      );
 
       await user.click(screen.getByRole("button", { name: "Add tool" }));
-      await waitFor(() => expect(screen.getByText("Pick get_weather")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("Pick get_weather")).toBeInTheDocument(),
+      );
       await user.click(screen.getByText("Pick get_weather"));
 
       expect(screen.getByText("city")).toBeInTheDocument();
@@ -677,10 +1052,14 @@ describe("AddTestDialog", () => {
 
     it("removes a selected tool", async () => {
       const user = setupUser();
-      render(<AddTestDialog {...baseProps({ initialTab: "tool-invocation" })} />);
+      render(
+        <AddTestDialog {...baseProps({ initialTab: "tool-invocation" })} />,
+      );
 
       await user.click(screen.getByRole("button", { name: "Add tool" }));
-      await waitFor(() => expect(screen.getByText("Pick get_weather")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("Pick get_weather")).toBeInTheDocument(),
+      );
       await user.click(screen.getByText("Pick get_weather"));
       expect(screen.getByText("get_weather")).toBeInTheDocument();
 
@@ -692,12 +1071,63 @@ describe("AddTestDialog", () => {
       expect(screen.queryByText("get_weather")).not.toBeInTheDocument();
     });
 
+    it("opens the create-tool flow from its own button, separate from the tool picker", async () => {
+      const user = setupUser();
+      render(
+        <AddTestDialog {...baseProps({ initialTab: "tool-invocation" })} />,
+      );
+      await user.click(screen.getByRole("button", { name: "Create tool" }));
+      expect(createToolFlowSlots[0].isOpen).toBe(true);
+      expect(
+        screen.queryByTestId("tool-picker"),
+      ).not.toBeInTheDocument();
+    });
+
+    it("selects the newly created tool into the test's tool call, with no agent to attach to", async () => {
+      const user = setupUser();
+      render(
+        <AddTestDialog {...baseProps({ initialTab: "tool-invocation" })} />,
+      );
+      await user.click(screen.getByRole("button", { name: "Create tool" }));
+      await user.click(screen.getByText("Finish creating tool"));
+
+      expect(screen.getByText("get_forecast")).toBeInTheDocument();
+      expect(attachToolsToAgentMock).not.toHaveBeenCalled();
+    });
+
+    it("also attaches the new tool to the agent when the dialog is scoped to one", async () => {
+      const user = setupUser();
+      render(
+        <AddTestDialog
+          {...baseProps({
+            initialTab: "tool-invocation",
+            agentUuid: "agent-42",
+          })}
+        />,
+      );
+      await user.click(screen.getByRole("button", { name: "Create tool" }));
+      await user.click(screen.getByText("Finish creating tool"));
+
+      expect(screen.getByText("get_forecast")).toBeInTheDocument();
+      await waitFor(() =>
+        expect(attachToolsToAgentMock).toHaveBeenCalledWith(
+          "agent-42",
+          ["tool-new"],
+          "test-token",
+        ),
+      );
+    });
+
     it("switches a tool's parameter editor into JSON mode and edits raw JSON", async () => {
       const user = setupUser();
-      render(<AddTestDialog {...baseProps({ initialTab: "tool-invocation" })} />);
+      render(
+        <AddTestDialog {...baseProps({ initialTab: "tool-invocation" })} />,
+      );
 
       await user.click(screen.getByRole("button", { name: "Add tool" }));
-      await waitFor(() => expect(screen.getByText("Pick get_weather")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("Pick get_weather")).toBeInTheDocument(),
+      );
       await user.click(screen.getByText("Pick get_weather"));
 
       await user.click(screen.getByRole("button", { name: "JSON" }));
@@ -715,16 +1145,22 @@ describe("AddTestDialog", () => {
 
     it("selects an inbuilt tool with no configurable parameters", async () => {
       const user = setupUser();
-      render(<AddTestDialog {...baseProps({ initialTab: "tool-invocation" })} />);
+      render(
+        <AddTestDialog {...baseProps({ initialTab: "tool-invocation" })} />,
+      );
 
       await user.click(screen.getByRole("button", { name: "Add tool" }));
-      await waitFor(() => expect(screen.getByText("Pick inbuilt tool")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("Pick inbuilt tool")).toBeInTheDocument(),
+      );
       await user.click(screen.getByText("Pick inbuilt tool"));
 
       expect(screen.getByText("End conversation")).toBeInTheDocument();
       expect(screen.getByText("Should have been called")).toBeInTheDocument();
       // No parameters section for an inbuilt tool.
-      expect(screen.queryByText("Accept any values for the parameters")).not.toBeInTheDocument();
+      expect(
+        screen.queryByText("Accept any values for the parameters"),
+      ).not.toBeInTheDocument();
     });
   });
 
@@ -735,9 +1171,13 @@ describe("AddTestDialog", () => {
       const { container } = render(
         <AddTestDialog {...baseProps({ initialTab: "next-reply", onClose })} />,
       );
-      await waitFor(() => expect(screen.getByText("Correctness")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("Correctness")).toBeInTheDocument(),
+      );
 
-      const backdrop = container.querySelector(".absolute.inset-0.bg-black\\/50") as HTMLElement;
+      const backdrop = container.querySelector(
+        ".absolute.inset-0.bg-black\\/50",
+      ) as HTMLElement;
       await user.click(backdrop);
       expect(onClose).toHaveBeenCalledTimes(1);
     });
@@ -746,13 +1186,19 @@ describe("AddTestDialog", () => {
       const user = setupUser();
       const onClose = jest.fn();
       const { container } = render(
-        <ControlledDialog {...baseProps({ initialTab: "next-reply", onClose })} />,
+        <ControlledDialog
+          {...baseProps({ initialTab: "next-reply", onClose })}
+        />,
       );
-      await waitFor(() => expect(screen.getByText("Correctness")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("Correctness")).toBeInTheDocument(),
+      );
 
       await user.type(screen.getByPlaceholderText("Your test name"), "Edited");
 
-      const backdrop = container.querySelector(".absolute.inset-0.bg-black\\/50") as HTMLElement;
+      const backdrop = container.querySelector(
+        ".absolute.inset-0.bg-black\\/50",
+      ) as HTMLElement;
       await user.click(backdrop);
 
       expect(screen.getByText("Discard changes?")).toBeInTheDocument();
@@ -765,24 +1211,34 @@ describe("AddTestDialog", () => {
       const user = setupUser();
       const onClose = jest.fn();
       const { container } = render(
-        <ControlledDialog {...baseProps({ initialTab: "next-reply", onClose })} />,
+        <ControlledDialog
+          {...baseProps({ initialTab: "next-reply", onClose })}
+        />,
       );
-      await waitFor(() => expect(screen.getByText("Correctness")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("Correctness")).toBeInTheDocument(),
+      );
 
       await user.type(screen.getByPlaceholderText("Your test name"), "Edited");
-      const backdrop = container.querySelector(".absolute.inset-0.bg-black\\/50") as HTMLElement;
+      const backdrop = container.querySelector(
+        ".absolute.inset-0.bg-black\\/50",
+      ) as HTMLElement;
       await user.click(backdrop);
 
       await user.click(screen.getByRole("button", { name: "Discard" }));
       expect(onClose).toHaveBeenCalledTimes(1);
     });
 
-    it("Back button calls onClose directly (no discard guard)", async () => {
+    it("the top-right Close icon calls onClose directly (no discard guard)", async () => {
       const user = setupUser();
       const onClose = jest.fn();
-      render(<AddTestDialog {...baseProps({ initialTab: "next-reply", onClose })} />);
-      await waitFor(() => expect(screen.getByText("Correctness")).toBeInTheDocument());
-      await user.click(screen.getByRole("button", { name: "Back" }));
+      render(
+        <AddTestDialog {...baseProps({ initialTab: "next-reply", onClose })} />,
+      );
+      await waitFor(() =>
+        expect(screen.getByText("Correctness")).toBeInTheDocument(),
+      );
+      await user.click(screen.getByLabelText("Close"));
       expect(onClose).toHaveBeenCalledTimes(1);
     });
   });
@@ -810,7 +1266,11 @@ describe("AddTestDialog", () => {
         evaluation: {
           type: "tool_call",
           tool_calls: [
-            { tool: "tool-weather", arguments: { city: "Delhi" }, is_called: true },
+            {
+              tool: "tool-weather",
+              arguments: { city: "Delhi" },
+              is_called: true,
+            },
           ],
         },
       };
@@ -825,7 +1285,9 @@ describe("AddTestDialog", () => {
         />,
       );
 
-      await waitFor(() => expect(screen.getByText("get_weather")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("get_weather")).toBeInTheDocument(),
+      );
       expect(screen.getByRole("button", { name: "Save" })).toBeInTheDocument();
       expect(screen.getByDisplayValue("Book a flight")).toBeInTheDocument();
     });
@@ -847,7 +1309,11 @@ describe("AddTestDialog", () => {
     it("shows Creating... while isCreating during a fresh create submit", () => {
       render(
         <AddTestDialog
-          {...baseProps({ initialTab: "next-reply", isCreating: true, testName: "New" })}
+          {...baseProps({
+            initialTab: "next-reply",
+            isCreating: true,
+            testName: "New",
+          })}
         />,
       );
       expect(screen.getByText("Creating...")).toBeInTheDocument();
@@ -863,7 +1329,11 @@ describe("AddTestDialog", () => {
       };
       render(
         <AddTestDialog
-          {...baseProps({ initialTab: "next-reply", initialConfig, testName: "T" })}
+          {...baseProps({
+            initialTab: "next-reply",
+            initialConfig,
+            testName: "T",
+          })}
         />,
       );
       await waitFor(() =>
@@ -891,8 +1361,14 @@ describe("AddTestDialog", () => {
 
     it("updates the description field", async () => {
       const user = setupUser();
-      render(<ControlledDialog {...baseProps({ mode: "labelItem", setItemDescription: jest.fn() })} />);
-      const descriptionBox = screen.getByPlaceholderText(/Optional — what is this item about/);
+      render(
+        <ControlledDialog
+          {...baseProps({ mode: "labelItem", setItemDescription: jest.fn() })}
+        />,
+      );
+      const descriptionBox = screen.getByPlaceholderText(
+        /\(Optional\) What is this item about/,
+      );
       await user.type(descriptionBox, "Some notes");
       expect(descriptionBox).toHaveValue("Some notes");
     });
@@ -917,7 +1393,9 @@ describe("AddTestDialog", () => {
   describe("save-and-run shortcut", () => {
     it("does not render the run button unless showRunAfterSave is set", async () => {
       render(<AddTestDialog {...baseProps({ initialTab: "next-reply" })} />);
-      await waitFor(() => expect(screen.getByText("Correctness")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("Correctness")).toBeInTheDocument(),
+      );
       expect(
         screen.queryByRole("button", { name: /Run test/ }),
       ).not.toBeInTheDocument();
@@ -962,7 +1440,9 @@ describe("AddTestDialog", () => {
           })}
         />,
       );
-      await waitFor(() => expect(screen.getByText("Correctness")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("Correctness")).toBeInTheDocument(),
+      );
 
       await user.type(screen.getByPlaceholderText("Your test name"), "My test");
       const textareas = document.querySelectorAll("textarea[data-msg-id]");
@@ -1003,7 +1483,9 @@ describe("AddTestDialog", () => {
         );
       }
       render(<CreatingWrapper />);
-      await waitFor(() => expect(screen.getByText("Correctness")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(screen.getByText("Correctness")).toBeInTheDocument(),
+      );
 
       await user.type(screen.getByPlaceholderText("Your test name"), "My test");
       const textareas = document.querySelectorAll("textarea[data-msg-id]");
@@ -1150,6 +1632,404 @@ describe("AddTestDialog", () => {
       await user.click(screen.getByRole("button", { name: "Discard and run" }));
       expect(onSubmit).toHaveBeenCalledTimes(1);
       expect(onSubmit.mock.calls[0][2]).toEqual({ runAfterSave: true });
+    });
+  });
+
+  describe("agentNature", () => {
+    it("still offers the reply and tool questions when agentNature is omitted (conversation, unchanged)", () => {
+      render(<AddTestDialog {...baseProps()} />);
+      expect(
+        screen.getByText("Does the agent give the right reply?"),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText("Does the agent use the right tool?"),
+      ).toBeInTheDocument();
+      // Conversation is hidden for every agent, not just general ones.
+      expect(screen.queryByText("Conversation test")).not.toBeInTheDocument();
+    });
+
+    it("does not seed the conversation-agent Correctness default for a general agent", async () => {
+      render(
+        <AddTestDialog
+          {...baseProps({ initialTab: "next-reply", agentNature: "general" })}
+        />,
+      );
+      // The editor renders (the info banner is gone outside labelling mode)
+      // and the llm-type Correctness default is not seeded.
+      await waitFor(() =>
+        expect(screen.getByText("Test name")).toBeInTheDocument(),
+      );
+      expect(screen.queryByText("Correctness")).not.toBeInTheDocument();
+    });
+
+    it("seeds a general agent's next-reply evaluators from llm-general, not llm, and skips the default-correctness fallback", async () => {
+      // TONE_EVALUATOR is an "llm" evaluator linked to the agent. For a
+      // general agent the seeding looks for "llm-general" evaluators
+      // instead, so it should find nothing here, and — unlike the
+      // conversation-agent case — must not fall back to the seeded default
+      // correctness evaluator either.
+      render(
+        <AddTestDialog
+          {...baseProps({
+            initialTab: "next-reply",
+            agentNature: "general",
+            agentEvaluatorUuids: [TONE_EVALUATOR.uuid],
+          })}
+        />,
+      );
+      await waitFor(() =>
+        expect(
+          screen.getByText("Add at least one evaluator to grade the agent's next reply"),
+        ).toBeInTheDocument(),
+      );
+      expect(screen.queryByText("Correctness")).not.toBeInTheDocument();
+      expect(screen.queryByText("Tone check")).not.toBeInTheDocument();
+    });
+
+    it("still seeds the default-correctness evaluator for a conversation agent with no agent evaluators", async () => {
+      render(
+        <AddTestDialog
+          {...baseProps({
+            initialTab: "next-reply",
+            agentNature: "conversation",
+          })}
+        />,
+      );
+      await waitFor(() => expect(screen.getByText("Correctness")).toBeInTheDocument());
+    });
+
+    const GENERAL_EVALUATOR = {
+      uuid: "eval-general",
+      name: "Output check",
+      description: "Checks the output",
+      slug: null,
+      is_default: false,
+      evaluator_type: "llm-general",
+      live_version: { variables: [] },
+    };
+
+    it("shows a single input box instead of the conversation builder for a general agent's Output tab", async () => {
+      render(
+        <AddTestDialog
+          {...baseProps({ initialTab: "next-reply", agentNature: "general" })}
+        />,
+      );
+      await waitFor(() =>
+        expect(screen.getByPlaceholderText("Enter the input given to the agent")).toBeInTheDocument(),
+      );
+      // The multi-turn chat-message builder is gone entirely for this case.
+      expect(document.querySelectorAll("textarea[data-msg-id]").length).toBe(0);
+      expect(screen.queryByText("Add message")).not.toBeInTheDocument();
+    });
+
+    it("blocks submission when a general agent's input is empty", async () => {
+      const user = setupUser();
+      const onSubmit = jest.fn();
+      global.fetch = mockFetchImpl([WEATHER_TOOL], [GENERAL_EVALUATOR]);
+      render(
+        <ControlledDialog
+          {...baseProps({
+            initialTab: "next-reply",
+            agentNature: "general",
+            agentEvaluatorUuids: [GENERAL_EVALUATOR.uuid],
+            onSubmit,
+          })}
+        />,
+      );
+      await waitFor(() => expect(screen.getByText("Output check")).toBeInTheDocument());
+      await user.type(screen.getByPlaceholderText("Your test name"), "General test");
+
+      await user.click(screen.getByRole("button", { name: "Create" }));
+
+      expect(onSubmit).not.toHaveBeenCalled();
+      expect(screen.getByText("Input cannot be empty")).toBeInTheDocument();
+    });
+
+    it("submits a general test with `input`, `evaluation.type: general`, and no history key", async () => {
+      const user = setupUser();
+      const onSubmit = jest.fn();
+      global.fetch = mockFetchImpl([WEATHER_TOOL], [GENERAL_EVALUATOR]);
+      render(
+        <ControlledDialog
+          {...baseProps({
+            initialTab: "next-reply",
+            agentNature: "general",
+            agentEvaluatorUuids: [GENERAL_EVALUATOR.uuid],
+            onSubmit,
+          })}
+        />,
+      );
+      await waitFor(() => expect(screen.getByText("Output check")).toBeInTheDocument());
+      await user.type(screen.getByPlaceholderText("Your test name"), "General test");
+      await user.type(
+        screen.getByPlaceholderText("Enter the input given to the agent"),
+        "Summarize this article: ...",
+      );
+
+      await user.click(screen.getByRole("button", { name: "Create" }));
+
+      expect(onSubmit).toHaveBeenCalledTimes(1);
+      const [config, evaluators] = onSubmit.mock.calls[0];
+      expect(config).toEqual({
+        input: "Summarize this article: ...",
+        evaluation: { type: "general" },
+      });
+      expect(config.history).toBeUndefined();
+      expect(evaluators).toEqual([{ evaluator_uuid: "eval-general" }]);
+    });
+
+    it("treats an existing general test as general even with no agentNature (the /tests page)", async () => {
+      // The standalone /tests page has no agent, so it cannot pass
+      // agentNature. Without recognising the test's own type, the dialog
+      // would show the conversation builder and save it back as a
+      // `response` test, losing the input.
+      const user = setupUser();
+      const onSubmit = jest.fn();
+      const initialConfig: TestConfig = {
+        input: "Summarise this article",
+        evaluation: { type: "general" },
+      };
+      global.fetch = mockFetchImpl([WEATHER_TOOL], [GENERAL_EVALUATOR]);
+      render(
+        <AddTestDialog
+          {...baseProps({
+            isEditing: true,
+            initialTab: "next-reply",
+            initialConfig,
+            initialEvaluators: [
+              {
+                evaluator_uuid: GENERAL_EVALUATOR.uuid,
+                name: "Output check",
+                slug: null,
+                variables: [],
+              },
+            ],
+            testName: "Existing general test",
+            onSubmit,
+          })}
+        />,
+      );
+
+      // The single input box is shown, holding the test's own input.
+      await waitFor(() =>
+        expect(
+          screen.getByDisplayValue("Summarise this article"),
+        ).toBeInTheDocument(),
+      );
+
+      await user.click(screen.getByRole("button", { name: "Save" }));
+      expect(onSubmit).toHaveBeenCalledTimes(1);
+      const [config] = onSubmit.mock.calls[0];
+      // Saved back as a general test, not converted to a response one.
+      expect(config.evaluation.type).toBe("general");
+      expect(config.input).toBe("Summarise this article");
+      expect(config.history).toBeUndefined();
+    });
+
+    it("populates the input box from an existing general test's config.input on edit", async () => {
+      const initialConfig: TestConfig = {
+        input: "What is the capital of France?",
+        evaluation: { type: "general" },
+      };
+      global.fetch = mockFetchImpl([WEATHER_TOOL], [GENERAL_EVALUATOR]);
+      render(
+        <AddTestDialog
+          {...baseProps({
+            isEditing: true,
+            initialTab: "next-reply",
+            agentNature: "general",
+            initialConfig,
+            testName: "Existing general test",
+          })}
+        />,
+      );
+      await waitFor(() =>
+        expect(
+          screen.getByDisplayValue("What is the capital of France?"),
+        ).toBeInTheDocument(),
+      );
+    });
+
+    it("shows a single input box instead of the conversation builder on a general agent's Tool call tab", async () => {
+      render(
+        <AddTestDialog
+          {...baseProps({
+            initialTab: "tool-invocation",
+            agentNature: "general",
+          })}
+        />,
+      );
+      await waitFor(() =>
+        expect(
+          screen.getByPlaceholderText("Enter the input given to the agent"),
+        ).toBeInTheDocument(),
+      );
+      // The multi-turn chat-message builder is gone; the tool picker stays.
+      expect(document.querySelectorAll("textarea[data-msg-id]").length).toBe(0);
+      expect(screen.getByText("Tools to test")).toBeInTheDocument();
+    });
+
+    it("submits a general agent's tool call test with `input`, no history, and evaluation.type tool_call", async () => {
+      const user = setupUser();
+      const onSubmit = jest.fn();
+      render(
+        <ControlledDialog
+          {...baseProps({
+            initialTab: "tool-invocation",
+            agentNature: "general",
+            onSubmit,
+          })}
+        />,
+      );
+
+      await user.click(screen.getByRole("button", { name: "Add tool" }));
+      await waitFor(() =>
+        expect(screen.getByText("Pick get_weather")).toBeInTheDocument(),
+      );
+      await user.click(screen.getByText("Pick get_weather"));
+
+      await user.type(
+        screen.getByPlaceholderText("Your test name"),
+        "Weather tool test",
+      );
+      await user.type(
+        screen.getByPlaceholderText("Expected value"),
+        "Bangalore",
+      );
+      await user.type(
+        screen.getByPlaceholderText("Enter the input given to the agent"),
+        "What is the weather in Bangalore?",
+      );
+
+      await user.click(screen.getByRole("button", { name: "Create" }));
+
+      expect(onSubmit).toHaveBeenCalledTimes(1);
+      const [config] = onSubmit.mock.calls[0];
+      expect(config).toEqual({
+        input: "What is the weather in Bangalore?",
+        evaluation: {
+          type: "tool_call",
+          tool_calls: [
+            {
+              tool: "get_weather",
+              arguments: { city: { match_type: "exact", value: "Bangalore" } },
+              accept_any_arguments: false,
+            },
+          ],
+        },
+      });
+      expect(config.history).toBeUndefined();
+    });
+
+    it("blocks submission when a general agent's tool call test has an empty input", async () => {
+      const user = setupUser();
+      const onSubmit = jest.fn();
+      render(
+        <ControlledDialog
+          {...baseProps({
+            initialTab: "tool-invocation",
+            agentNature: "general",
+            onSubmit,
+          })}
+        />,
+      );
+
+      await user.click(screen.getByRole("button", { name: "Add tool" }));
+      await waitFor(() =>
+        expect(screen.getByText("Pick get_weather")).toBeInTheDocument(),
+      );
+      await user.click(screen.getByText("Pick get_weather"));
+
+      await user.type(
+        screen.getByPlaceholderText("Your test name"),
+        "Weather tool test",
+      );
+      await user.type(
+        screen.getByPlaceholderText("Expected value"),
+        "Bangalore",
+      );
+
+      await user.click(screen.getByRole("button", { name: "Create" }));
+
+      expect(onSubmit).not.toHaveBeenCalled();
+      expect(screen.getByText("Input cannot be empty")).toBeInTheDocument();
+    });
+
+    it("keeps a conversation agent's tool call test on history, with no input", async () => {
+      const user = setupUser();
+      const onSubmit = jest.fn();
+      render(
+        <ControlledDialog
+          {...baseProps({
+            initialTab: "tool-invocation",
+            agentNature: "conversation",
+            onSubmit,
+          })}
+        />,
+      );
+
+      await user.click(screen.getByRole("button", { name: "Add tool" }));
+      await waitFor(() =>
+        expect(screen.getByText("Pick get_weather")).toBeInTheDocument(),
+      );
+      await user.click(screen.getByText("Pick get_weather"));
+
+      await user.type(
+        screen.getByPlaceholderText("Your test name"),
+        "Weather tool test",
+      );
+      await user.type(
+        screen.getByPlaceholderText("Expected value"),
+        "Bangalore",
+      );
+      expect(
+        screen.queryByPlaceholderText("Enter the input given to the agent"),
+      ).not.toBeInTheDocument();
+      const textareas = document.querySelectorAll("textarea[data-msg-id]");
+      for (const ta of Array.from(textareas)) {
+        await user.type(ta, "message");
+      }
+
+      await user.click(screen.getByRole("button", { name: "Create" }));
+
+      expect(onSubmit).toHaveBeenCalledTimes(1);
+      const [config] = onSubmit.mock.calls[0];
+      expect(config.input).toBeUndefined();
+      expect(Array.isArray(config.history)).toBe(true);
+      expect(config.history.length).toBeGreaterThan(0);
+      expect(config.evaluation.type).toBe("tool_call");
+    });
+
+    it("opens a saved tool call test that carries `input` on the input box, with no agentNature", async () => {
+      const initialConfig: TestConfig = {
+        input: "What is the weather in Bangalore?",
+        evaluation: {
+          type: "tool_call",
+          tool_calls: [
+            {
+              tool: "get_weather",
+              arguments: { city: { match_type: "exact", value: "Bangalore" } },
+              accept_any_arguments: false,
+            },
+          ],
+        },
+      };
+      render(
+        <AddTestDialog
+          {...baseProps({
+            isEditing: true,
+            initialTab: "tool-invocation",
+            initialConfig,
+            testName: "Saved general tool call test",
+          })}
+        />,
+      );
+      await waitFor(() =>
+        expect(
+          screen.getByDisplayValue("What is the weather in Bangalore?"),
+        ).toBeInTheDocument(),
+      );
+      expect(document.querySelectorAll("textarea[data-msg-id]").length).toBe(0);
     });
   });
 });

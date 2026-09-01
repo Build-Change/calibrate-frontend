@@ -2,8 +2,7 @@
 import { reportError } from "@/lib/reportError";
 
 import React, { useState, useEffect, useRef } from "react";
-import Link from "next/link";
-import { useSearchParams, useRouter } from "next/navigation";
+import { Link, useSearchParams, useRouter } from "@/lib/nav";
 import { signOut } from "next-auth/react";
 import { useAccessToken } from "@/hooks";
 import { readNameConflictMessage } from "@/lib/parseBackendError";
@@ -13,6 +12,8 @@ import {
   ToolsTabContent,
   // DataExtractionTabContent, // TODO: temporarily disabled — extraction UI removed for now
   TestsTabContent,
+  RunsTabContent,
+  TracesTabContent,
   EvaluatorsTabContent,
   SettingsTabContent,
 } from "@/components/agent-tabs";
@@ -25,9 +26,16 @@ import {
   findModelInProviders,
   useVerifyConnection,
   usePageErrorState,
+  useAgentHasRuns,
 } from "@/hooks";
-import { SpinnerIcon, CheckCircleIcon } from "@/components/icons";
+import {
+  SpinnerIcon,
+  CheckCircleIcon,
+  CopyIcon,
+  SaveIcon,
+} from "@/components/icons";
 import { NotFoundState } from "@/components/ui";
+import { DuplicateAgentDialog } from "@/components/DuplicateAgentDialog";
 import { VerifyErrorPopover } from "@/components/VerifyErrorPopover";
 import {
   VerifyRequestPreviewDialog,
@@ -44,6 +52,7 @@ export type AgentDetailHeaderState = {
   isSaving: boolean;
   onSave: () => void;
   onEditName: () => void;
+  onDuplicate: () => void;
   isConnectionUnverified: boolean;
   isVerifying: boolean;
   onVerify: () => void;
@@ -61,6 +70,7 @@ type AgentData = {
   uuid: string;
   name: string;
   type?: "agent" | "connection";
+  interaction_type?: "conversation" | "general";
   config: Record<string, any>;
   created_at: string;
   updated_at: string;
@@ -80,6 +90,8 @@ type TabType =
   | "tools"
   | "data-extraction"
   | "tests"
+  | "runs"
+  | "traces"
   | "evaluators"
   | "settings";
 
@@ -89,22 +101,37 @@ const tabLabels: Record<TabType, string> = {
   tools: "Tools",
   "data-extraction": "Data extraction",
   tests: "Tests",
+  runs: "Evaluations",
+  traces: "Traces",
   evaluators: "Evaluators",
   settings: "Settings",
 };
 
+// Evaluations, then Tests, then Evaluators: past runs are what the reader
+// comes back for, and the tests and evaluators behind them follow. Agent and
+// Tools stay in front of all three on a build agent, since that is where it is
+// put together.
 const calibrateTabs: TabType[] = [
   "agent",
   "tools",
   // "data-extraction", // TODO: temporarily disabled — extraction UI removed for now
-  "evaluators",
+  "runs",
   "tests",
+  "evaluators",
+  "traces",
   "settings",
 ];
+// Connection sits next to Settings: it is set up once, while evaluations,
+// tests and evaluators are what the reader comes back to. Tools sits right
+// after it — a connection agent's own code decides what it can call, but the
+// tools registered here are still what its tool-call tests are built against.
 const connectionTabs: TabType[] = [
-  "connection",
-  "evaluators",
+  "runs",
   "tests",
+  "evaluators",
+  "traces",
+  "connection",
+  "tools",
   "settings",
 ];
 
@@ -129,12 +156,21 @@ export function AgentDetail({
   };
 
   const { providers: llmProviders } = useOpenRouterModels();
+  // The Evaluations tab is hidden until this agent has at least one run:
+  // an empty tab tells the reader nothing.
+  const { hasRuns, markHasRuns } = useAgentHasRuns(
+    agentUuid,
+    backendAccessToken,
+  );
 
   const [agent, setAgent] = useState<AgentData | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const { errorCode, reset: resetErrorCode, captureResponse } =
-    usePageErrorState();
+  const {
+    errorCode,
+    reset: resetErrorCode,
+    captureResponse,
+  } = usePageErrorState();
   const [activeTab, setActiveTab] = useState<TabType>(getInitialTab);
   // Keep-alive: track which tabs have been opened. Each tab is mounted the
   // first time it's opened and then hidden (not unmounted) when switching
@@ -155,6 +191,27 @@ export function AgentDetail({
   const shouldRenderTab = (tab: TabType) =>
     activeTab === tab || visitedTabs.has(tab);
 
+  // Nothing has been run yet, so the Evaluations tab is gone: land on the
+  // first tab that is still there.
+  useEffect(() => {
+    if (hasRuns === false && activeTab === "runs" && agent) {
+      performTabSwitch(agent.type === "connection" ? "tests" : "agent");
+    }
+  }, [hasRuns, activeTab, agent]);
+
+  // Bumped when the Traces tab turns traces into tests, so the Tests tab shows
+  // them even when it was already open earlier in this visit.
+  const [testsReloadKey, setTestsReloadKey] = useState(0);
+
+  // Bumped when a run starts on the Tests tab, so the Runs tab shows it even
+  // when it was already open earlier in this visit.
+  const [runsReloadKey, setRunsReloadKey] = useState(0);
+
+  // Bumped when the Tests tab attaches an evaluator to the agent (via the
+  // agent defaults prompt), so the Evaluators tab shows it even when it was
+  // already open earlier in this visit.
+  const [evaluatorsReloadKey, setEvaluatorsReloadKey] = useState(0);
+
   // Name editing dialog state
   const [isEditNameDialogOpen, setIsEditNameDialogOpen] = useState(false);
   const [editedName, setEditedName] = useState("");
@@ -173,14 +230,25 @@ export function AgentDetail({
     useState(false);
   const [pendingTab, setPendingTab] = useState<TabType | null>(null);
 
-  // Hide the floating "Talk to Us" button when the edit name dialog is open
-  useHideFloatingButton(isEditNameDialogOpen);
+  const [isDuplicateDialogOpen, setIsDuplicateDialogOpen] = useState(false);
 
-  // Helper to perform the actual tab switch + URL update
+  // Hide the floating "Talk to Us" button while a dialog is open
+  useHideFloatingButton(isEditNameDialogOpen);
+  useHideFloatingButton(isDuplicateDialogOpen);
+
+  // Helper to perform the actual tab switch + URL update. Read from the live
+  // address, not the router snapshot, so params the Tests tab just wrote are
+  // never dropped or resurrected.
   const performTabSwitch = (tab: TabType) => {
     setActiveTab(tab);
-    const params = new URLSearchParams(searchParams.toString());
+    const params = new URLSearchParams(window.location.search);
     params.set("tab", tab);
+    // `testId` belongs to the Tests tab and `runId` to Evaluations. Leaving
+    // either on the address while the reader is elsewhere would re-open that
+    // test or run the next time its tab is shown, and after a reload nothing
+    // would clear them.
+    if (tab !== "tests") params.delete("testId");
+    if (tab !== "runs") params.delete("runId");
     window.history.replaceState(null, "", `?${params.toString()}`);
   };
 
@@ -215,9 +283,11 @@ export function AgentDetail({
   // Save state
   const [isSaving, setIsSaving] = useState(false);
   const [showSaveToast, setShowSaveToast] = useState(false);
-  const saveRef = useRef<
-    (options?: { silent?: boolean }) => void | Promise<void>
-  >(() => {});
+  // Resolves to true when the save landed. Duplicating waits on this so the
+  // copy carries what is on screen, not the older version on the server.
+  const saveRef = useRef<(options?: { silent?: boolean }) => Promise<boolean>>(
+    async () => true,
+  );
   const isSavingRef = useRef(false);
 
   // Tracks the verified state of the connection agent at the moment data was
@@ -384,11 +454,13 @@ export function AgentDetail({
         const data: AgentData = await response.json();
         setAgent(data);
 
-        // Set initial tab based on agent type
+        // Set initial tab based on agent type. A Connect agent opens on
+        // Evaluations, its first tab: its connection is set up once, while its
+        // past runs are what the reader comes back for.
         const currentTab = searchParams.get("tab") as TabType | null;
         if (data.type === "connection") {
           if (!currentTab || !connectionTabs.includes(currentTab)) {
-            setActiveTab("connection");
+            setActiveTab("runs");
           }
         } else {
           if (!currentTab || !calibrateTabs.includes(currentTab)) {
@@ -598,7 +670,7 @@ export function AgentDetail({
   // Update save function ref when relevant state changes
   useEffect(() => {
     saveRef.current = async (options?: { silent?: boolean }) => {
-      if (!agent) return;
+      if (!agent) return false;
       const silent = options?.silent === true;
 
       try {
@@ -662,7 +734,7 @@ export function AgentDetail({
 
         if (response.status === 401) {
           await signOut({ callbackUrl: "/login" });
-          return;
+          return false;
         }
 
         if (!response.ok) {
@@ -702,11 +774,13 @@ export function AgentDetail({
         if (!silent) {
           setShowSaveToast(true);
         }
+        return true;
       } catch (err) {
         reportError("Error saving agent:", err);
         if (!silent) {
           alert(err instanceof Error ? err.message : "Failed to save agent");
         }
+        return false;
       } finally {
         setIsSaving(false);
         isSavingRef.current = false;
@@ -962,6 +1036,7 @@ export function AgentDetail({
         isSaving,
         onSave: () => saveRef.current(),
         onEditName: handleOpenEditNameDialog,
+        onDuplicate: () => setIsDuplicateDialogOpen(true),
         isConnectionUnverified,
         isVerifying: verify.isVerifying,
         onVerify: handleVerifyClick,
@@ -1036,7 +1111,7 @@ export function AgentDetail({
   }
 
   return (
-    <div className="space-y-4 md:space-y-6 py-4 md:py-0">
+    <div className="space-y-4 md:space-y-6 py-4 md:py-6">
       {/* Agent Header - only shown when not using external header */}
       {!onHeaderStateChange && (
         <div className="flex items-center justify-between gap-3 -mt-2 md:-mt-4">
@@ -1069,6 +1144,13 @@ export function AgentDetail({
             </h1>
           </div>
           <div className="flex items-center gap-2 flex-shrink-0">
+            <button
+              onClick={() => setIsDuplicateDialogOpen(true)}
+              className="h-8 md:h-9 px-3 md:px-4 rounded-md text-xs md:text-sm font-medium border border-border bg-background text-foreground hover:bg-accent transition-colors cursor-pointer flex items-center gap-2"
+            >
+              <CopyIcon className="w-4 h-4" />
+              Duplicate
+            </button>
             {isConnectionUnverified && (
               <div className="relative">
                 <button
@@ -1100,8 +1182,14 @@ export function AgentDetail({
               disabled={isSaving}
               className="h-8 md:h-9 px-4 md:px-6 rounded-md text-xs md:text-sm font-medium bg-foreground text-background hover:opacity-90 transition-opacity cursor-pointer disabled:opacity-70 disabled:cursor-not-allowed flex items-center gap-2"
             >
-              {isSaving && <SpinnerIcon className="w-4 h-4 animate-spin" />}
-              {isSaving ? "" : "Save"}
+              {isSaving ? (
+                <SpinnerIcon className="w-4 h-4 animate-spin" />
+              ) : (
+                <>
+                  <SaveIcon className="w-4 h-4" />
+                  Save
+                </>
+              )}
             </button>
           </div>
         </div>
@@ -1112,8 +1200,9 @@ export function AgentDetail({
         className="hide-scrollbar flex items-center gap-3 md:gap-4 lg:gap-6 border-b border-border overflow-x-auto -mx-4 md:mx-0 px-4 md:px-0"
         style={{ scrollbarWidth: "none", msOverflowStyle: "none" }}
       >
-        {(agent.type === "connection" ? connectionTabs : calibrateTabs).map(
-          (tab) => (
+        {(agent.type === "connection" ? connectionTabs : calibrateTabs)
+          .filter((tab) => tab !== "runs" || hasRuns !== false)
+          .map((tab) => (
             <button
               key={tab}
               data-tour={`agent-tab-${tab}`}
@@ -1126,8 +1215,7 @@ export function AgentDetail({
             >
               {tabLabels[tab]}
             </button>
-          ),
-        )}
+          ))}
       </div>
 
       {/* Tab Content Container — the outer wrapper's `space-y` already sets
@@ -1140,13 +1228,16 @@ export function AgentDetail({
           <div className={activeTab === "connection" ? undefined : "hidden"}>
             <AgentConnectionTabContent
               agentUuid={agentUuid}
+              agentNature={agent.interaction_type ?? "conversation"}
               agentUrl={connectionUrl}
               onAgentUrlChange={setConnectionUrl}
               agentHeaders={connectionHeaders}
               onAgentHeadersChange={setConnectionHeaders}
               connectionConfig={connectionConfig}
               onConnectionConfigChange={setConnectionConfig}
-              onSave={() => saveRef.current()}
+              onSave={async () => {
+                await saveRef.current();
+              }}
               isSaving={isSaving}
               onVerificationSuccess={handleConnectionVerifySuccess}
             />
@@ -1204,9 +1295,14 @@ export function AgentDetail({
         {shouldRenderTab("tests") && (
           <div className={activeTab === "tests" ? undefined : "hidden"}>
             <TestsTabContent
+              // Adding traces to tests creates tests linked to this agent. The
+              // Tests tab loads its list once, so remount it to pick them up.
+              key={testsReloadKey}
               agentUuid={agentUuid}
               agentName={agent.name}
               agentType={agent.type}
+              isActive={activeTab === "tests"}
+              agentNature={agent.interaction_type ?? "conversation"}
               connectionVerified={
                 agent.type === "connection"
                   ? connectionConfig.connection_verified === true
@@ -1246,6 +1342,60 @@ export function AgentDetail({
                 }))
               }
               onGoToConnectionSettings={() => performTabSwitch("connection")}
+              // Turning benchmarking on from the Tests tab. Setting it here is
+              // enough to persist it: the auto-save effects above save the
+              // benchmarking toggle for both verified and unverified agents.
+              onEnableBenchmark={
+                agent.type === "connection"
+                  ? (provider: string) =>
+                      setConnectionConfig((prev) => ({
+                        ...prev,
+                        supports_benchmark: true,
+                        benchmark_provider: provider,
+                      }))
+                  : undefined
+              }
+              onRunStarted={() => {
+                markHasRuns();
+                setRunsReloadKey((k) => k + 1);
+              }}
+              // Closing the run window lands on Evaluations, where that run is
+              // listed, rather than back on the tests that started it.
+              onRunWindowClosed={() => {
+                markHasRuns();
+                setRunsReloadKey((k) => k + 1);
+                performTabSwitch("runs");
+              }}
+              onAgentDefaultsAttached={() =>
+                setEvaluatorsReloadKey((k) => k + 1)
+              }
+            />
+          </div>
+        )}
+
+        {/* Runs Tab Content */}
+        {hasRuns !== false && shouldRenderTab("runs") && (
+          <div className={activeTab === "runs" ? undefined : "hidden"}>
+            <RunsTabContent
+              key={runsReloadKey}
+              agentUuid={agentUuid}
+              agentName={agent.name}
+              isActive={activeTab === "runs"}
+            />
+          </div>
+        )}
+
+        {/* Traces Tab Content */}
+        {shouldRenderTab("traces") && (
+          <div className={activeTab === "traces" ? undefined : "hidden"}>
+            <TracesTabContent
+              agentUuid={agentUuid}
+              agentNature={agent.interaction_type ?? "conversation"}
+              onTestsCreated={() => setTestsReloadKey((k) => k + 1)}
+              onViewTests={() => performTabSwitch("tests")}
+              onAgentDefaultsAttached={() =>
+                setEvaluatorsReloadKey((k) => k + 1)
+              }
             />
           </div>
         )}
@@ -1253,7 +1403,12 @@ export function AgentDetail({
         {/* Evaluators Tab Content */}
         {shouldRenderTab("evaluators") && (
           <div className={activeTab === "evaluators" ? undefined : "hidden"}>
-            <EvaluatorsTabContent agentUuid={agentUuid} agentName={agent.name} />
+            <EvaluatorsTabContent
+              key={evaluatorsReloadKey}
+              agentUuid={agentUuid}
+              agentName={agent.name}
+              agentNature={agent.interaction_type ?? "conversation"}
+            />
           </div>
         )}
 
@@ -1269,6 +1424,21 @@ export function AgentDetail({
           </div>
         )}
       </div>
+
+      {/* Duplicate Agent Dialog */}
+      {isDuplicateDialogOpen && (
+        <DuplicateAgentDialog
+          agentUuid={agentUuid}
+          agentName={agent.name}
+          onClose={() => setIsDuplicateDialogOpen(false)}
+          onDuplicated={(newAgentUuid) =>
+            router.push(`/agents/${newAgentUuid}`)
+          }
+          // The copy is made from the agent stored on the server, so save what
+          // is on screen first.
+          onBeforeDuplicate={() => saveRef.current({ silent: true })}
+        />
+      )}
 
       {/* Edit Name Dialog */}
       {isEditNameDialogOpen && (
@@ -1472,6 +1642,7 @@ export function AgentDetail({
       )}
 
       <VerifyRequestPreviewDialog
+        agentNature={agent.interaction_type ?? "conversation"}
         open={verifyDialogOpen}
         onClose={() => setVerifyDialogOpen(false)}
         onConfirm={handleVerifyConfirm}

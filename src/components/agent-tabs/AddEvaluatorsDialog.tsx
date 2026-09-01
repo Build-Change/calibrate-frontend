@@ -2,12 +2,12 @@
 
 import React, { useState, useEffect } from "react";
 import { useHideFloatingButton } from "@/components/AppLayout";
-import {
-  EvaluatorTypePill,
-  OutputTypePill,
-} from "@/components/EvaluatorPills";
+import { useAccessToken } from "@/hooks";
+import { EvaluatorPicker } from "@/components/evaluators/EvaluatorPicker";
+import { DeleteConfirmationDialog } from "@/components/DeleteConfirmationDialog";
+import { deleteEvaluator } from "@/lib/evaluatorApi";
+import { reportError } from "@/lib/reportError";
 import type { EvaluatorData } from "@/lib/evaluatorApi";
-import { isOwnedEvaluator } from "@/lib/evaluatorApi";
 
 type AddEvaluatorsDialogProps = {
   isOpen: boolean;
@@ -16,6 +16,20 @@ type AddEvaluatorsDialogProps = {
   onClose: () => void;
   /** Parent does the attaching + refresh; we just hand back the picked uuids. */
   onAdd: (selectedUuids: string[]) => Promise<void> | void;
+  /** The line under the title. Says where the evaluators are going. */
+  description?: string;
+  /** Offer full-conversation evaluators, hidden everywhere else. */
+  allowConversationType?: boolean;
+  /**
+   * Called from the "Create evaluator" button shown when there is nothing left
+   * to add. The dialog closes itself first; the parent opens its create flow.
+   */
+  onCreateEvaluator?: () => void;
+  /**
+   * Called after a permanent delete from the preview panel succeeds, so the
+   * parent can drop it from its own evaluators list too.
+   */
+  onEvaluatorDeleted?: (evaluatorUuid: string) => void;
 };
 
 export function AddEvaluatorsDialog({
@@ -23,19 +37,25 @@ export function AddEvaluatorsDialog({
   availableEvaluators,
   onClose,
   onAdd,
+  description = "Choose evaluators from your library to add to this agent",
+  allowConversationType = false,
+  onCreateEvaluator,
+  onEvaluatorDeleted,
 }: AddEvaluatorsDialogProps) {
   // Hide the floating "Talk to Us" button while the modal is open.
   useHideFloatingButton(isOpen);
+  const accessToken = useAccessToken();
 
-  const [search, setSearch] = useState("");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<EvaluatorData | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   // Reset transient state each time the dialog opens so a re-open starts fresh.
   useEffect(() => {
     if (isOpen) {
-      setSearch("");
       setSelectedIds(new Set());
       setSaving(false);
       setError(null);
@@ -44,92 +64,11 @@ export function AddEvaluatorsDialog({
 
   if (!isOpen) return null;
 
-  const q = search.trim().toLowerCase();
-  const filteredEvaluators = availableEvaluators.filter((ev) => {
-    if (!q) return true;
-    return (
-      ev.name.toLowerCase().includes(q) ||
-      (ev.description ?? "").toLowerCase().includes(q)
-    );
-  });
-  const defaultEvaluators = filteredEvaluators.filter(
-    (ev) => !isOwnedEvaluator(ev),
+  // Nothing this dialog could add, so there is nothing to tick and nothing to
+  // confirm: the picker shows its own message and Create evaluator instead.
+  const hasAnythingToAdd = availableEvaluators.some(
+    (e) => allowConversationType || e.evaluator_type !== "conversation",
   );
-  const customEvaluators = filteredEvaluators.filter((ev) =>
-    isOwnedEvaluator(ev),
-  );
-  const showSections =
-    defaultEvaluators.length > 0 && customEvaluators.length > 0;
-
-  const renderEvaluatorRow = (ev: EvaluatorData) => {
-    const checked = selectedIds.has(ev.uuid);
-    return (
-      <label
-        key={ev.uuid}
-        className="flex items-start gap-3 px-3 py-2.5 hover:bg-muted/30 transition-colors cursor-pointer"
-      >
-        <input
-          type="checkbox"
-          checked={checked}
-          onChange={() => toggle(ev.uuid)}
-          className="mt-0.5 w-4 h-4 cursor-pointer accent-foreground"
-        />
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="text-sm font-medium text-foreground">
-              {ev.name}
-            </span>
-            {ev.evaluator_type && (
-              <EvaluatorTypePill evaluatorType={ev.evaluator_type} />
-            )}
-            {ev.output_type && (
-              <OutputTypePill outputType={ev.output_type} />
-            )}
-          </div>
-          {ev.description && (
-            <div className="text-xs text-muted-foreground line-clamp-2 mt-0.5">
-              {ev.description}
-            </div>
-          )}
-        </div>
-      </label>
-    );
-  };
-
-  const renderEvaluatorList = () => {
-    if (filteredEvaluators.length === 0) {
-      return (
-        <div className="p-4 text-sm text-muted-foreground">
-          {q
-            ? "No matching evaluators."
-            : availableEvaluators.length === 0
-              ? "All evaluators are already added"
-              : "No evaluators yet."}
-        </div>
-      );
-    }
-
-    if (!showSections) {
-      return filteredEvaluators.map(renderEvaluatorRow);
-    }
-
-    return (
-      <>
-        <div>
-          <div className="px-3 pt-3 pb-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
-            My evaluators
-          </div>
-          {customEvaluators.map(renderEvaluatorRow)}
-        </div>
-        <div>
-          <div className="px-3 pt-3 pb-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
-            Default
-          </div>
-          {defaultEvaluators.map(renderEvaluatorRow)}
-        </div>
-      </>
-    );
-  };
 
   const toggle = (uuid: string) => {
     setSelectedIds((prev) => {
@@ -147,6 +86,29 @@ export function AddEvaluatorsDialog({
     if (!saving) onClose();
   };
 
+  const confirmDeleteEvaluator = async () => {
+    if (!deleteTarget || !accessToken) return;
+    try {
+      setIsDeleting(true);
+      setDeleteError(null);
+      await deleteEvaluator(deleteTarget.uuid, accessToken);
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        next.delete(deleteTarget.uuid);
+        return next;
+      });
+      onEvaluatorDeleted?.(deleteTarget.uuid);
+      setDeleteTarget(null);
+    } catch (err) {
+      reportError("Error deleting evaluator:", err);
+      setDeleteError(
+        err instanceof Error ? err.message : "Failed to delete evaluator",
+      );
+    } finally {
+      setIsDeleting(false);
+    }
+  };
+
   const handleAdd = async () => {
     if (selectedIds.size === 0 || saving) return;
     try {
@@ -157,9 +119,7 @@ export function AddEvaluatorsDialog({
     } catch (err) {
       // Keep the dialog open and surface the failure instead of closing as if
       // the add succeeded.
-      setError(
-        err instanceof Error ? err.message : "Failed to add evaluators",
-      );
+      setError(err instanceof Error ? err.message : "Failed to add evaluators");
     } finally {
       setSaving(false);
     }
@@ -172,7 +132,9 @@ export function AddEvaluatorsDialog({
     >
       <div
         data-tour="add-evaluators-dialog"
-        className="bg-background border border-border rounded-xl w-full max-w-2xl shadow-2xl flex flex-col max-h-[90vh]"
+        // A real height, not just a cap: the columns inside fill the body, and a
+        // percentage of a content-sized box would leave them unscrollable.
+        className="bg-background border border-border rounded-xl w-full max-w-6xl shadow-2xl flex flex-col max-h-[90vh] md:h-[85vh]"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -182,7 +144,7 @@ export function AddEvaluatorsDialog({
               Add evaluators
             </h2>
             <p className="text-xs md:text-sm text-muted-foreground mt-1">
-              Choose evaluators from your library to add to this agent
+              {description}
             </p>
           </div>
           <button
@@ -208,90 +170,112 @@ export function AddEvaluatorsDialog({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-4 md:p-6 space-y-3">
-          {/* Search */}
-          <div className="relative">
-            <div className="absolute inset-y-0 left-0 flex items-center pl-3 pointer-events-none">
-              <svg
-                className="w-4 h-4 text-muted-foreground"
-                fill="none"
-                viewBox="0 0 24 24"
-                stroke="currentColor"
-                strokeWidth={2}
-              >
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  d="M21 21l-5.197-5.197m0 0A7.5 7.5 0 105.196 5.196a7.5 7.5 0 0010.607 10.607z"
-                />
-              </svg>
-            </div>
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search evaluators"
-              className="w-full h-9 pl-9 pr-3 rounded-md text-sm border border-border bg-background text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-accent"
-            />
-          </div>
-
-          {/* Checkbox list */}
-          <div className="border border-border rounded-md max-h-96 overflow-y-auto divide-y divide-border">
-            {renderEvaluatorList()}
-          </div>
+        {/* The picker is the whole body, so let it have the height rather
+            than scrolling the body around it. */}
+        <div className="flex-1 min-h-0 overflow-y-auto md:overflow-hidden p-4 md:p-6">
+          <EvaluatorPicker
+            evaluators={availableEvaluators}
+            selectedIds={selectedIds}
+            onToggle={toggle}
+            emptyMessage="Every evaluator in your library is already added"
+            emptyAction={
+              onCreateEvaluator && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onCreateEvaluator();
+                  }}
+                  className="h-9 md:h-10 px-3 md:px-4 rounded-md text-sm md:text-base font-medium border cursor-pointer transition-colors bg-emerald-500/12 border-emerald-500/45 text-emerald-950 dark:text-emerald-100 hover:bg-emerald-500/22 dark:hover:bg-emerald-500/18"
+                >
+                  Create evaluator
+                </button>
+              )
+            }
+            allowConversationType={allowConversationType}
+            fillHeight
+            onDeleteEvaluator={(uuid) => {
+              const target = availableEvaluators.find((e) => e.uuid === uuid);
+              if (target) setDeleteTarget(target);
+            }}
+          />
         </div>
 
-        {/* Footer */}
-        <div className="flex flex-col gap-2 px-5 md:px-6 py-4 border-t border-border">
-          {error && (
-            <p
-              role="alert"
-              className="text-sm text-red-600 dark:text-red-400 text-right"
-            >
-              {error}
-            </p>
-          )}
-          <div className="flex items-center justify-end gap-2 md:gap-3">
-          <button
-            onClick={handleClose}
-            disabled={saving}
-            className="h-9 md:h-10 px-4 rounded-md text-sm md:text-base font-medium border border-border bg-background dark:bg-muted hover:bg-muted/50 dark:hover:bg-accent transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            Cancel
-          </button>
-          <button
-            data-tour="evaluators-add-confirm"
-            onClick={handleAdd}
-            disabled={selectedIds.size === 0 || saving}
-            className="h-9 md:h-10 px-4 rounded-md text-sm md:text-base font-medium bg-foreground text-background hover:opacity-90 transition-opacity cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
-          >
-            {saving && (
-              <svg
-                className="w-4 h-4 animate-spin"
-                fill="none"
-                viewBox="0 0 24 24"
+        {/* Deleting an evaluator from its own preview panel — permanent, from
+            the whole workspace, not just this agent. */}
+        <DeleteConfirmationDialog
+          isOpen={deleteTarget !== null}
+          onClose={() => {
+            setDeleteTarget(null);
+            setDeleteError(null);
+          }}
+          onConfirm={confirmDeleteEvaluator}
+          title="Delete evaluator"
+          message={`Are you sure you want to permanently delete "${deleteTarget?.name}"? This removes it from the whole workspace, not just this agent.`}
+          confirmText="Delete"
+          isDeleting={isDeleting}
+          extraContent={
+            deleteError && (
+              <p role="alert" className="text-sm text-red-500">
+                {deleteError}
+              </p>
+            )
+          }
+        />
+
+        {/* Footer — only when there is something to add. */}
+        {hasAnythingToAdd && (
+          <div className="flex flex-col gap-2 px-5 md:px-6 py-4 border-t border-border">
+            {error && (
+              <p
+                role="alert"
+                className="text-sm text-red-600 dark:text-red-400 text-right"
               >
-                <circle
-                  className="opacity-25"
-                  cx="12"
-                  cy="12"
-                  r="10"
-                  stroke="currentColor"
-                  strokeWidth="4"
-                />
-                <path
-                  className="opacity-75"
-                  fill="currentColor"
-                  d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-                />
-              </svg>
+                {error}
+              </p>
             )}
-            {saving
-              ? "Adding..."
-              : `Add${selectedIds.size > 0 ? ` (${selectedIds.size})` : ""}`}
-          </button>
+            <div className="flex items-center justify-end gap-2 md:gap-3">
+              <button
+                onClick={handleClose}
+                disabled={saving}
+                className="h-9 md:h-10 px-4 rounded-md text-sm md:text-base font-medium border border-border bg-background dark:bg-muted hover:bg-muted/50 dark:hover:bg-accent transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                Cancel
+              </button>
+              <button
+                data-tour="evaluators-add-confirm"
+                onClick={handleAdd}
+                disabled={selectedIds.size === 0 || saving}
+                className="h-9 md:h-10 px-4 rounded-md text-sm md:text-base font-medium bg-foreground text-background hover:opacity-90 transition-opacity cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
+              >
+                {saving && (
+                  <svg
+                    className="w-4 h-4 animate-spin"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                  >
+                    <circle
+                      className="opacity-25"
+                      cx="12"
+                      cy="12"
+                      r="10"
+                      stroke="currentColor"
+                      strokeWidth="4"
+                    />
+                    <path
+                      className="opacity-75"
+                      fill="currentColor"
+                      d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
+                    />
+                  </svg>
+                )}
+                {saving
+                  ? "Adding..."
+                  : `Add${selectedIds.size > 0 ? ` (${selectedIds.size})` : ""}`}
+              </button>
+            </div>
           </div>
-        </div>
+        )}
       </div>
     </div>
   );

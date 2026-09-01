@@ -4,12 +4,12 @@ import React, { useState, useEffect, useMemo } from "react";
 import { useParams } from "next/navigation";
 import { sttProviders } from "@/components/agent-tabs/constants/providers";
 import { PublicPageLayout, PublicNotFound, PublicLoading } from "@/components/PublicPageLayout";
+import { ResultTabs } from "@/components/ui";
 import {
   STTEvaluationAbout,
   STTEvaluationLeaderboard,
   STTEvaluationOutputs,
   findFirstEvaluatorRuns,
-  evaluatorColumnsFromRuns,
   evaluatorDescriptionMapFromRuns,
   hasSemanticWerMetric,
   hasSarvamMetrics,
@@ -20,6 +20,11 @@ import {
   STTEvaluationTopPicks,
   hasSttTopPicks,
 } from "@/components/eval-details";
+import {
+  deriveEvaluatorColumns,
+  publicEvaluatorColumnArgs,
+  STT_RESERVED_METRIC_KEYS,
+} from "@/lib/evaluatorColumns";
 import type { LatencyMetric } from "@/components/eval-details/ttsEvalTypes";
 import { readEvaluatorCell } from "@/components/eval-details/EvaluatorScoreCell";
 import type { AudioCostBreakdown } from "@/lib/audioCost";
@@ -164,25 +169,18 @@ export default function PublicSTTPage() {
     fetchData();
   }, [token]);
 
-  // Derive the per-evaluator columns. Prefers `evaluator_runs` (new format)
-  // and falls back to a single legacy `llm_judge_*` column when the
-  // response is from an older job, using the public default evaluator
-  // metadata endpoint for the fallback label/type.
+  // Derive the per-evaluator columns through the same function the signed-in
+  // page uses, so both readers get the same columns from the same response
+  // shape. See `deriveEvaluatorColumns` for the priority order across the four
+  // shapes the backend has emitted. The only difference here is that a share
+  // link knows one evaluator, the run's default, instead of the whole list.
   const evaluatorColumns: STTEvaluatorColumn[] = useMemo(() => {
     const providerResults = data?.provider_results ?? [];
-    const firstRuns = findFirstEvaluatorRuns(providerResults);
-
-    const columns = firstRuns
-      ? evaluatorColumnsFromRuns<STTEvaluatorColumn>(firstRuns)
-      : [
-          {
-            key: "llm_judge",
-            label: defaultEvaluator?.name ?? "Evaluator",
-            outputType: defaultEvaluator?.output_type ?? "binary",
-            scoreField: "llm_judge_score",
-            reasoningField: "llm_judge_reasoning",
-          },
-        ];
+    const columns = deriveEvaluatorColumns({
+      providerResults,
+      reservedMetricKeys: STT_RESERVED_METRIC_KEYS,
+      ...publicEvaluatorColumnArgs(defaultEvaluator),
+    });
 
     return visibleEvaluatorColumns(columns, {
       leaderboardSummary: data?.leaderboard_summary,
@@ -286,26 +284,16 @@ export default function PublicSTTPage() {
             )}
             {/* Tab Nav */}
             <div className="flex gap-2 border-b border-border">
-              {(
-                [
-                  { id: "leaderboard", label: "Leaderboard" },
-                  ...(showTopPicks
-                    ? [{ id: "top-picks", label: "Model selection" }]
-                    : []),
-                  { id: "outputs", label: "Outputs" },
-                  { id: "about", label: "About" },
-                ] as { id: typeof activeTab; label: string }[]
-              ).map((t) => (
-                <button
-                  key={t.id}
-                  onClick={() => setActiveTab(t.id)}
-                  className={`px-4 py-2 text-[13px] font-medium border-b-2 transition-colors cursor-pointer ${
-                    activeTab === t.id ? "border-foreground text-foreground" : "border-transparent text-muted-foreground hover:text-foreground"
-                  }`}
-                >
-                  {t.label}
-                </button>
-              ))}
+              <ResultTabs
+                tabs={[
+                  "leaderboard",
+                  ...(showTopPicks ? (["top-picks"] as const) : []),
+                  "outputs",
+                  "about",
+                ]}
+                activeTab={activeTab}
+                onChange={setActiveTab}
+              />
             </div>
 
             {/* Leaderboard Tab */}

@@ -3,7 +3,6 @@
 import type { Dispatch, SetStateAction } from "react";
 import {
   EVALUATOR_TYPE_LABELS,
-  EVALUATOR_TYPE_TOOLTIPS,
   type EvaluatorType,
 } from "@/components/EvaluatorPills";
 import type { LLMModel } from "@/components/agent-tabs/constants/providers";
@@ -38,8 +37,9 @@ type CreateEvaluatorSidebarProps = {
   createError: string | null;
   isCreating: boolean;
   isNameDuplicate: (name: string) => boolean;
+  /** Lets the create action put the cursor back on a name it cannot accept. */
+  nameInputRef?: React.RefObject<HTMLInputElement | null>;
   onClose: () => void;
-  onOpenUseCasePicker: () => void;
   onOpenModelPicker: () => void;
   onCreate: () => void;
   setEvaluatorName: (value: string) => void;
@@ -70,8 +70,8 @@ export function CreateEvaluatorSidebar({
   createError,
   isCreating,
   isNameDuplicate,
+  nameInputRef,
   onClose,
-  onOpenUseCasePicker,
   onOpenModelPicker,
   onCreate,
   setEvaluatorName,
@@ -131,15 +131,16 @@ export function CreateEvaluatorSidebar({
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-4 md:p-6 flex flex-col gap-4 md:gap-6">
+        <div className="flex-1 min-h-0 overflow-y-auto p-4 md:p-6 flex flex-col gap-4 md:gap-6">
           <div>
             <label className="block text-xs md:text-sm font-medium mb-2">
               Name <span className="text-red-500">*</span>
             </label>
             <input
               type="text"
+              ref={nameInputRef}
               value={evaluatorName}
-              placeholder="e.g., Follows Refund Policy"
+              placeholder="e.g. Gives the correct vaccination schedule"
               onChange={(e) => {
                 setEvaluatorName(e.target.value);
                 setCreateNameError(null);
@@ -177,32 +178,11 @@ export function CreateEvaluatorSidebar({
             />
           </div>
 
-          {evaluatorType && (
-            <div>
-              <label className="block text-xs md:text-sm font-medium mb-2">
-                Use case
-              </label>
-              <div className="flex items-center justify-between gap-3 px-3 md:px-4 h-9 md:h-10 rounded-md border border-border bg-muted/40 dark:bg-muted">
-                <span className="text-sm md:text-base text-foreground">
-                  {EVALUATOR_TYPE_LABELS[evaluatorType]}
-                </span>
-                <button
-                  type="button"
-                  onClick={onOpenUseCasePicker}
-                  className="text-xs md:text-sm text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
-                >
-                  Change
-                </button>
-              </div>
-              <p className="text-xs md:text-sm text-muted-foreground mt-2">
-                {EVALUATOR_TYPE_TOOLTIPS[evaluatorType]}
-              </p>
-            </div>
-          )}
+          {/* No use-case row: the place this was opened from decides it. */}
 
           <div>
             <label className="block text-xs md:text-sm font-medium mb-2">
-              Output type <span className="text-red-500">*</span>
+              Review type <span className="text-red-500">*</span>
             </label>
             <div className="inline-flex rounded-md border border-border p-1">
               {(["binary", "rating"] as const).map((type) => {
@@ -399,7 +379,6 @@ export function CreateEvaluatorSidebar({
                 </span>
               </div>
             )}
-          <div className="h-4 md:h-6 shrink-0" aria-hidden="true" />
         </div>
 
         <div className="px-6 py-4 border-t border-border space-y-3">

@@ -1,4 +1,13 @@
-import { testTypeLabel, getUnitTestBreakdown } from "../testTypes";
+import {
+  testTypeLabel,
+  isUnanswered,
+  type TestRowLike,
+  getRunBreakdown,
+  modelComparisonName,
+  runDisplayName,
+  isRunStopped,
+  isNotRun,
+} from "../testTypes";
 
 describe("testTypeLabel", () => {
   it("labels tool_call", () => {
@@ -10,16 +19,20 @@ describe("testTypeLabel", () => {
   });
 
   it("labels response", () => {
-    expect(testTypeLabel("response")).toBe("Next Reply");
+    expect(testTypeLabel("response")).toBe("Agent Response");
+  });
+
+  it("labels general the same as response", () => {
+    expect(testTypeLabel("general")).toBe("Agent Response");
   });
 
   it("uses default fallback for unknown type", () => {
-    expect(testTypeLabel("mystery")).toBe("Next Reply");
+    expect(testTypeLabel("mystery")).toBe("Agent Response");
   });
 
   it("uses default fallback for null/undefined", () => {
-    expect(testTypeLabel(null)).toBe("Next Reply");
-    expect(testTypeLabel(undefined)).toBe("Next Reply");
+    expect(testTypeLabel(null)).toBe("Agent Response");
+    expect(testTypeLabel(undefined)).toBe("Agent Response");
   });
 
   it("uses custom fallback when provided", () => {
@@ -28,57 +41,167 @@ describe("testTypeLabel", () => {
   });
 });
 
-describe("getUnitTestBreakdown", () => {
-  it("returns null for null/undefined/empty results", () => {
-    expect(getUnitTestBreakdown(null)).toBeNull();
-    expect(getUnitTestBreakdown(undefined)).toBeNull();
-    expect(getUnitTestBreakdown([])).toBeNull();
+describe("isUnanswered", () => {
+  it("is true only when the backend says the test produced no answer", () => {
+    expect(isUnanswered({ unanswered: true })).toBe(true);
+    expect(isUnanswered({ unanswered: false })).toBe(false);
+    expect(isUnanswered({})).toBe(false);
+    expect(isUnanswered({ unanswered: null })).toBe(false);
   });
 
-  it("counts passed via passed:true", () => {
-    const result = getUnitTestBreakdown([{ passed: true }]);
-    expect(result).toEqual({ passed: 1, failed: 0, errored: 0 });
+  it("does not read a failed verdict as a test that never answered", () => {
+    // The whole point of the flag: from calibrate 0.0.74 a test that produced
+    // no answer comes back as `passed: false`, exactly like a wrong answer.
+    expect(isUnanswered({ passed: false } as TestRowLike)).toBe(false);
   });
 
-  it("counts passed via status: passed", () => {
-    const result = getUnitTestBreakdown([{ passed: null, status: "passed" }]);
-    expect(result).toEqual({ passed: 1, failed: 0, errored: 0 });
+  it("does not read a missing verdict as a test that never answered", () => {
+    // This was the old rule, and it is the bug this flag exists to correct: no
+    // verdict now means only that the test has not finished.
+    expect(isUnanswered({ passed: null } as TestRowLike)).toBe(false);
+    expect(isUnanswered({ passed: undefined } as TestRowLike)).toBe(false);
+  });
+});
+
+describe("getRunBreakdown", () => {
+  it("returns null when the run reports no tests", () => {
+    expect(getRunBreakdown({})).toBeNull();
+    expect(getRunBreakdown({ total_tests: 0 })).toBeNull();
+    expect(getRunBreakdown({ total_tests: null })).toBeNull();
   });
 
-  it("counts errored via error field", () => {
-    const result = getUnitTestBreakdown([
-      { passed: false, error: "boom" },
-    ]);
-    expect(result).toEqual({ passed: 0, failed: 0, errored: 1 });
+  it("splits the run into passed, wrong answers, and tests that never ran", () => {
+    expect(
+      getRunBreakdown({ total_tests: 10, passed: 6, unanswered_tests: 3 }),
+    ).toEqual({ passed: 6, failed: 1, unanswered: 3 });
   });
 
-  it("counts errored via status: error", () => {
-    const result = getUnitTestBreakdown([{ passed: false, status: "error" }]);
-    expect(result).toEqual({ passed: 0, failed: 0, errored: 1 });
+  it("treats a run with no unanswered count as having none", () => {
+    expect(getRunBreakdown({ total_tests: 4, passed: 3 })).toEqual({
+      passed: 3,
+      failed: 1,
+      unanswered: 0,
+    });
   });
 
-  it("counts errored via passed: null", () => {
-    const result = getUnitTestBreakdown([{ passed: null }]);
-    expect(result).toEqual({ passed: 0, failed: 0, errored: 1 });
+  it("never reports a negative number of wrong answers", () => {
+    expect(
+      getRunBreakdown({ total_tests: 2, passed: 2, unanswered_tests: 1 }),
+    ).toEqual({ passed: 2, failed: 0, unanswered: 1 });
+  });
+});
+
+describe("modelComparisonName", () => {
+  it("calls a backend-named benchmark a model comparison, keeping its number", () => {
+    expect(modelComparisonName("Benchmark 3")).toBe("Model comparison 3");
   });
 
-  it("counts errored via passed: undefined", () => {
-    const result = getUnitTestBreakdown([{ passed: undefined as unknown as boolean }]);
-    expect(result).toEqual({ passed: 0, failed: 0, errored: 1 });
+  it("names an unnamed run when the backend has not sent one yet", () => {
+    expect(modelComparisonName(null)).toBe("Model comparison");
+    expect(modelComparisonName("  ")).toBe("Model comparison");
   });
 
-  it("counts genuine failure (passed:false, no error signal)", () => {
-    const result = getUnitTestBreakdown([{ passed: false, status: "failed" }]);
-    expect(result).toEqual({ passed: 0, failed: 1, errored: 0 });
+  it("leaves a name of its own alone", () => {
+    expect(modelComparisonName("Nightly sweep")).toBe("Nightly sweep");
   });
 
-  it("mixes passed, failed, and errored", () => {
-    const result = getUnitTestBreakdown([
-      { passed: true },
-      { passed: false, status: "failed" },
-      { passed: null },
-      { passed: false, error: "oops" },
-    ]);
-    expect(result).toEqual({ passed: 1, failed: 1, errored: 2 });
+  it("leaves a typed name that starts with Benchmark alone", () => {
+    expect(modelComparisonName("Benchmark before v2")).toBe(
+      "Benchmark before v2",
+    );
+  });
+});
+
+describe("runDisplayName", () => {
+  it("calls a plain run an evaluation run, keeping its number", () => {
+    expect(runDisplayName("llm-unit-test", "Run 12")).toBe("Evaluation run 12");
+  });
+
+  it("calls a multi-model run a model comparison", () => {
+    expect(runDisplayName("llm-benchmark", "Benchmark 3")).toBe(
+      "Model comparison 3",
+    );
+  });
+
+  it("names a run the backend has not named yet", () => {
+    expect(runDisplayName("llm-unit-test", "")).toBe("Evaluation run");
+    expect(runDisplayName("llm-benchmark", null)).toBe("Model comparison");
+  });
+
+  it("leaves a typed name alone, including one that starts with Run", () => {
+    expect(runDisplayName("llm-unit-test", "Regression before v2")).toBe(
+      "Regression before v2",
+    );
+    expect(runDisplayName("llm-unit-test", "Run before the fix")).toBe(
+      "Run before the fix",
+    );
+  });
+});
+
+describe("isRunStopped", () => {
+  it("is true only when the backend says the run was stopped", () => {
+    expect(isRunStopped({ status: "done", aborted: true })).toBe(true);
+  });
+
+  it("is false for a run that finished on its own", () => {
+    expect(isRunStopped({ status: "done" })).toBe(false);
+    expect(isRunStopped({ status: "done", aborted: false })).toBe(false);
+    expect(isRunStopped({ status: "done", aborted: null })).toBe(false);
+  });
+
+  it("does not read a failed run as a stopped one", () => {
+    expect(isRunStopped({ status: "failed" })).toBe(false);
+  });
+});
+
+describe("isNotRun", () => {
+  it("reads the backend's own flag", () => {
+    expect(isNotRun({ not_run: true }, false)).toBe(true);
+  });
+
+  it("counts a test with no verdict on a stopped run as never run", () => {
+    // The run is finished, so nothing more is coming for that test.
+    expect(isNotRun({ passed: null }, true)).toBe(true);
+    expect(isNotRun({}, true)).toBe(true);
+  });
+
+  it("leaves a test with no verdict alone while the run is still going", () => {
+    expect(isNotRun({ passed: null }, false)).toBe(false);
+  });
+
+  it("does not touch a test that answered, stopped run or not", () => {
+    expect(isNotRun({ passed: false }, true)).toBe(false);
+    expect(isNotRun({ passed: true }, true)).toBe(false);
+  });
+});
+
+describe("getRunBreakdown on a stopped run", () => {
+  it("counts the tests it never started as not run, never as failures", () => {
+    // 10 tests linked, stopped after 3 passed and 1 failed.
+    expect(
+      getRunBreakdown({
+        total_tests: 10,
+        passed: 3,
+        failed: 1,
+        aborted: true,
+      }),
+    ).toEqual({ passed: 3, failed: 1, unanswered: 6 });
+  });
+
+  it("counts every test as not run when the run says nothing yet", () => {
+    expect(
+      getRunBreakdown({
+        total_tests: 10,
+        passed: null,
+        failed: null,
+        aborted: true,
+      }),
+    ).toEqual({ passed: 0, failed: 0, unanswered: 10 });
+  });
+
+  it("still works failures out from the total on a run that was not stopped", () => {
+    expect(
+      getRunBreakdown({ total_tests: 10, passed: 3, unanswered_tests: 1 }),
+    ).toEqual({ passed: 3, failed: 6, unanswered: 1 });
   });
 });

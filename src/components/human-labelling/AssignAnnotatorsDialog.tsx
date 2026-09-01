@@ -1,10 +1,15 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import Link from "next/link";
 import { useHideFloatingButton } from "@/components/AppLayout";
-import { EmptyState } from "@/components/ui/LoadingState";
+import { SearchInput } from "@/components/ui/SearchInput";
 import { apiClient } from "@/lib/api";
+import {
+  createAnnotator,
+  renameAnnotator,
+  type NewAnnotator,
+} from "@/lib/annotatorApi";
+import { AddAnnotatorDialog } from "./AddAnnotatorDialog";
 
 type Annotator = {
   uuid: string;
@@ -15,6 +20,7 @@ type TaskEvaluator = {
   uuid: string;
   name: string;
   description?: string | null;
+  evaluator_type?: string | null;
 };
 
 /** Returns a new Set with `id` toggled in or out. */
@@ -40,50 +46,121 @@ function parseApiError(err: unknown, fallback: string): string {
   return err.message || fallback;
 }
 
+export type ReasoningMode = "optional" | "required" | "hidden";
+
+export type LabellingJobSettings = {
+  comments_enabled: boolean;
+  reasoning_mode: ReasoningMode;
+};
+
+/**
+ * One choice out of a short list, laid out like the checkbox rows above it.
+ * The fieldset names the group for screen readers and disables every option
+ * in it at once.
+ */
+function SettingChoice<T extends string>({
+  label,
+  help,
+  name,
+  value,
+  options,
+  disabled,
+  onChange,
+}: {
+  label: string;
+  help: string;
+  name: string;
+  value: T;
+  options: { value: T; label: string }[];
+  disabled: boolean;
+  onChange: (value: T) => void;
+}) {
+  return (
+    <fieldset className="space-y-1" disabled={disabled}>
+      <legend className="text-sm font-medium">{label}</legend>
+      <p className="text-xs text-muted-foreground">{help}</p>
+      <div className="pt-1">
+        {options.map((option) => (
+          <label
+            key={option.value}
+            className="flex items-center gap-3 py-1 cursor-pointer select-none"
+          >
+            <input
+              type="radio"
+              name={name}
+              value={option.value}
+              checked={value === option.value}
+              onChange={() => onChange(option.value)}
+              className="w-4 h-4 cursor-pointer accent-foreground disabled:cursor-not-allowed disabled:opacity-50"
+            />
+            <span className="text-sm">{option.label}</span>
+          </label>
+        ))}
+      </div>
+    </fieldset>
+  );
+}
+
 type AssignAnnotatorsDialogProps = {
   isOpen: boolean;
   accessToken: string;
-  selectedItemCount: number;
   /** Evaluators linked to the task — the pool the job can show in labelling. */
   evaluators: TaskEvaluator[];
+  /** True when at least one of the chosen items is answered by a tool call.
+   * Tool call correctness is then shown ticked and cannot be unticked, since
+   * such an item is always answered by it. With no such item it is not shown
+   * at all. */
+  hasToolCallItems: boolean;
+  /** True when at least one of the chosen items is answered by written text
+   * rather than a tool call. The AI-judge labels only apply to such an item,
+   * so with none chosen they are left out entirely — there is nothing for
+   * them to judge. */
+  hasNonToolCallItems: boolean;
   onClose: () => void;
-  /**
-   * `evaluatorIds` is `null` to include every task evaluator, or an explicit
-   * subset to show only those evaluators in the created labelling jobs.
-   */
+  /** The evaluators to show in the created labelling jobs. */
   onConfirm: (
     annotatorIds: string[],
-    evaluatorIds: string[] | null,
+    evaluatorIds: string[],
+    settings: LabellingJobSettings,
   ) => Promise<void> | void;
 };
 
 export function AssignAnnotatorsDialog({
   isOpen,
   accessToken,
-  selectedItemCount,
   evaluators,
+  hasToolCallItems,
+  hasNonToolCallItems,
   onClose,
   onConfirm,
 }: AssignAnnotatorsDialogProps) {
   useHideFloatingButton(isOpen);
 
   const [annotators, setAnnotators] = useState<Annotator[]>([]);
+  const [search, setSearch] = useState("");
+  const [addOpen, setAddOpen] = useState(false);
+  const [editingUuid, setEditingUuid] = useState<string | null>(null);
+  const [editingName, setEditingName] = useState("");
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [picked, setPicked] = useState<Set<string>>(new Set());
-  const [includeAllEvaluators, setIncludeAllEvaluators] = useState(true);
+  // Every label is shown in a job unless the user narrows it down.
   const [pickedEvaluators, setPickedEvaluators] = useState<Set<string>>(
     new Set(),
   );
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [commentsEnabled, setCommentsEnabled] = useState(true);
+  const [reasoningMode, setReasoningMode] = useState<ReasoningMode>("optional");
 
   useEffect(() => {
     if (!isOpen) return;
     setPicked(new Set());
-    setIncludeAllEvaluators(true);
-    setPickedEvaluators(new Set());
+    setCommentsEnabled(true);
+    setReasoningMode("optional");
     setSubmitError(null);
     let cancelled = false;
     const run = async () => {
@@ -105,39 +182,142 @@ export function AssignAnnotatorsDialog({
     };
   }, [isOpen, accessToken]);
 
+  // Start with every label picked, and re-seed if the task's labels arrive
+  // (or change) while the dialog is open.
+  // Tool call correctness is never a choice. It comes with a tool-call item
+  // and is added by the backend whether or not it is ticked here, so it is
+  // shown as already on when such an item is in the selection, and left out
+  // entirely when none is.
+  const toolCallEvaluators = evaluators.filter(
+    (ev) => ev.evaluator_type === "tool-call",
+  );
+  // The AI-judge labels only apply to an item answered in writing. With no
+  // such item in the selection none of them belong in the picker at all —
+  // this is what was missing before: the full task list showed here no
+  // matter which items were actually chosen.
+  const choosableEvaluators = hasNonToolCallItems
+    ? evaluators.filter((ev) => ev.evaluator_type !== "tool-call")
+    : [];
+  const shownToolCallEvaluators = hasToolCallItems ? toolCallEvaluators : [];
+
+  const evaluatorIdsKey = choosableEvaluators.map((ev) => ev.uuid).join(",");
+  useEffect(() => {
+    if (!isOpen) return;
+    setPickedEvaluators(
+      new Set(evaluatorIdsKey ? evaluatorIdsKey.split(",") : []),
+    );
+  }, [isOpen, evaluatorIdsKey]);
+
   if (!isOpen) return null;
 
   const toggle = (id: string) => setPicked((prev) => toggleInSet(prev, id));
 
-  const allPicked = annotators.length > 0 && picked.size === annotators.length;
-  const somePicked = picked.size > 0 && !allPicked;
+  // Select all and the list itself work on what the search leaves visible.
+  const visible = annotators.filter((a) =>
+    a.name.toLowerCase().includes(search.trim().toLowerCase()),
+  );
+  const allPicked =
+    visible.length > 0 && visible.every((a) => picked.has(a.uuid));
+  const somePicked = visible.some((a) => picked.has(a.uuid)) && !allPicked;
+  // Anything picked (all or just some) → clearing is the useful action.
   const toggleSelectAll = () => {
-    if (allPicked) {
-      setPicked(new Set());
-    } else {
-      setPicked(new Set(annotators.map((a) => a.uuid)));
+    setPicked((prev) => {
+      const next = new Set(prev);
+      const anyPicked = visible.some((a) => next.has(a.uuid));
+      visible.forEach((a) => {
+        if (anyPicked) next.delete(a.uuid);
+        else next.add(a.uuid);
+      });
+      return next;
+    });
+  };
+
+  // A freshly added annotator is almost always one the user wants to assign,
+  // so select it straight away.
+  const handleAnnotatorAdded = (a: NewAnnotator) => {
+    setAnnotators((prev) =>
+      [...prev.filter((x) => x.uuid !== a.uuid), a].sort((x, y) =>
+        x.name.localeCompare(y.name),
+      ),
+    );
+    setPicked((prev) => new Set(prev).add(a.uuid));
+    setLoadError(null);
+  };
+
+  const startEdit = (a: Annotator) => {
+    setEditingUuid(a.uuid);
+    setEditingName(a.name);
+    setEditError(null);
+  };
+
+  const cancelEdit = () => {
+    setEditingUuid(null);
+    setEditError(null);
+  };
+
+  const saveEdit = async () => {
+    if (!editingUuid || savingEdit) return;
+    const name = editingName.trim();
+    const current = annotators.find((a) => a.uuid === editingUuid);
+    if (!name || !current || name === current.name) {
+      cancelEdit();
+      return;
+    }
+    setSavingEdit(true);
+    setEditError(null);
+    try {
+      await renameAnnotator(accessToken, editingUuid, name);
+      setAnnotators((prev) =>
+        prev
+          .map((a) => (a.uuid === editingUuid ? { ...a, name } : a))
+          .sort((x, y) => x.name.localeCompare(y.name)),
+      );
+      setEditingUuid(null);
+    } catch (err) {
+      setEditError(
+        err instanceof Error ? err.message : "Failed to rename annotator",
+      );
+    } finally {
+      setSavingEdit(false);
     }
   };
+
+  // The dialog is short in this state, so it gets tighter outer spacing.
+  const noAnnotators = !loading && !loadError && annotators.length === 0;
 
   const toggleEvaluator = (id: string) =>
     setPickedEvaluators((prev) => toggleInSet(prev, id));
 
+  // A task with no labels at all can still be assigned; one with labels needs
+  // at least one picked.
   const evaluatorSelectionValid =
-    includeAllEvaluators || pickedEvaluators.size > 0;
+    choosableEvaluators.length === 0 || pickedEvaluators.size > 0;
+  const allEvaluatorsPicked =
+    choosableEvaluators.length > 0 &&
+    pickedEvaluators.size === choosableEvaluators.length;
 
-  // Only worth offering an evaluator choice (and the wider layout) when the
-  // task has more than one evaluator to pick between.
-  const showEvaluatorChoice = evaluators.length > 1;
+  // Only worth showing the column when there is more than one label on
+  // screen in total (choosable ones plus the locked tool-call one). With
+  // just one — a single choosable label, or only the tool-call label because
+  // every chosen item is a tool call — there is nothing to weigh, so the
+  // column is left out, same as the original one-label rule.
+  const totalShownLabels =
+    choosableEvaluators.length + shownToolCallEvaluators.length;
+  const showEvaluatorChoice = totalShownLabels > 1;
 
   const handleConfirm = async () => {
     if (picked.size === 0 || !evaluatorSelectionValid || submitting) return;
     setSubmitting(true);
     setSubmitError(null);
     try {
-      await onConfirm(
-        Array.from(picked),
-        includeAllEvaluators ? null : Array.from(pickedEvaluators),
-      );
+      const evaluatorIds = [
+        ...pickedEvaluators,
+        ...shownToolCallEvaluators.map((ev) => ev.uuid),
+      ];
+      await onConfirm(Array.from(picked), evaluatorIds, {
+        comments_enabled: commentsEnabled,
+        reasoning_mode: reasoningMode,
+      });
     } catch (err) {
       setSubmitError(parseApiError(err, "Failed to create jobs"));
     } finally {
@@ -154,7 +334,7 @@ export function AssignAnnotatorsDialog({
     >
       <div
         className={`bg-background border border-border rounded-xl shadow-2xl w-full flex flex-col max-h-[90vh] ${
-          showEvaluatorChoice ? "max-w-5xl" : "max-w-md"
+          showEvaluatorChoice ? "max-w-6xl" : "max-w-4xl"
         }`}
         onClick={(e) => e.stopPropagation()}
       >
@@ -187,17 +367,40 @@ export function AssignAnnotatorsDialog({
         </div>
         <div className="p-4 md:p-6 overflow-y-auto">
           <div
-            className={
-              showEvaluatorChoice
-                ? "grid grid-cols-1 md:grid-cols-3 gap-x-10 gap-y-4"
-                : ""
-            }
+            className={`grid grid-cols-1 gap-x-10 gap-y-4 ${
+              showEvaluatorChoice ? "md:grid-cols-3" : "md:grid-cols-2"
+            }`}
           >
-            <div className="space-y-2 flex flex-col min-h-0">
-              {showEvaluatorChoice && (
+            <div
+              className={`space-y-2 flex flex-col min-h-0 ${
+                noAnnotators ? "-my-2" : ""
+              }`}
+            >
+              <div className="flex items-center justify-between gap-3">
                 <p className="text-xs font-medium text-muted-foreground">
                   Annotators
                 </p>
+                {/* With none yet the button sits in the placeholder below. */}
+                {!noAnnotators && (
+                  <button
+                    type="button"
+                    onClick={() => setAddOpen(true)}
+                    // Disabled until the list has loaded, otherwise the
+                    // in-flight fetch would land afterwards and drop the new
+                    // annotator.
+                    disabled={submitting || loading}
+                    className="h-8 px-3 rounded-md text-xs font-medium border border-border bg-background hover:bg-muted/50 transition-colors cursor-pointer flex-shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    Add annotator
+                  </button>
+                )}
+              </div>
+              {annotators.length > 1 && (
+                <SearchInput
+                  value={search}
+                  onChange={setSearch}
+                  placeholder="Search annotators"
+                />
               )}
               <div className="space-y-2 overflow-y-auto pr-1 max-h-[55vh]">
                 {loading ? (
@@ -225,39 +428,9 @@ export function AssignAnnotatorsDialog({
                   </div>
                 ) : loadError ? (
                   <p className="text-sm text-red-500">{loadError}</p>
-                ) : annotators.length === 0 ? (
-                  <EmptyState
-                    icon={
-                      <svg
-                        className="w-7 h-7 text-muted-foreground"
-                        fill="none"
-                        viewBox="0 0 24 24"
-                        stroke="currentColor"
-                        strokeWidth={1.5}
-                      >
-                        <path
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          d="M15 19.128a9.38 9.38 0 002.625.372 9.337 9.337 0 004.121-.952 4.125 4.125 0 00-7.533-2.493M15 19.128v-.003c0-1.113-.285-2.16-.786-3.07M15 19.128v.106A12.318 12.318 0 018.624 21c-2.331 0-4.512-.645-6.374-1.766l-.001-.109a6.375 6.375 0 0111.964-3.07M12 6.375a3.375 3.375 0 11-6.75 0 3.375 3.375 0 016.75 0zm8.25 2.25a2.625 2.625 0 11-5.25 0 2.625 2.625 0 015.25 0z"
-                        />
-                      </svg>
-                    }
-                    title="No annotators yet"
-                    description={
-                      <>
-                        <Link
-                          href="/human-alignment?tab=annotators"
-                          className="underline underline-offset-2 hover:text-foreground transition-colors"
-                        >
-                          Add annotators
-                        </Link>{" "}
-                        to your account first
-                      </>
-                    }
-                  />
                 ) : (
                   <>
-                    {annotators.length > 1 && (
+                    {visible.length > 1 && (
                       <label className="flex items-center gap-3 px-3 py-2 cursor-pointer select-none">
                         <input
                           type="checkbox"
@@ -267,86 +440,210 @@ export function AssignAnnotatorsDialog({
                           }}
                           onChange={toggleSelectAll}
                           aria-label={
-                            allPicked
+                            picked.size > 0
                               ? "Unselect all annotators"
                               : "Select all annotators"
                           }
                           className="w-4 h-4 cursor-pointer accent-foreground"
                         />
                         <span className="text-xs font-medium text-muted-foreground">
-                          {allPicked ? "Unselect all" : "Select all"}
+                          {picked.size > 0 ? "Unselect all" : "Select all"}
                         </span>
                       </label>
                     )}
-                    {annotators.map((a) => (
-                      <label
-                        key={a.uuid}
-                        className="flex items-center gap-3 px-3 py-2 rounded-md border border-border hover:bg-muted/30 transition-colors cursor-pointer"
-                      >
-                        <input
-                          type="checkbox"
-                          checked={picked.has(a.uuid)}
-                          onChange={() => toggle(a.uuid)}
-                          className="w-4 h-4 cursor-pointer accent-foreground"
-                        />
-                        <div className="flex-1 min-w-0">
-                          <div className="text-sm font-medium truncate">
-                            {a.name}
+                    {visible.map((a) =>
+                      editingUuid === a.uuid ? (
+                        <div
+                          key={a.uuid}
+                          className="flex items-start gap-2 px-3 py-2 rounded-md border border-border"
+                        >
+                          <div className="flex-1 min-w-0 flex flex-col gap-1">
+                            <input
+                              type="text"
+                              value={editingName}
+                              onChange={(e) => setEditingName(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") saveEdit();
+                                else if (e.key === "Escape") cancelEdit();
+                              }}
+                              disabled={savingEdit}
+                              autoFocus
+                              aria-label="Annotator name"
+                              className={`min-w-0 text-sm font-medium bg-background border rounded-md px-2 py-1 outline-none focus:border-foreground disabled:opacity-50 ${
+                                editError ? "border-red-500" : "border-border"
+                              }`}
+                            />
+                            {editError && (
+                              <p className="text-xs text-red-500">
+                                {editError}
+                              </p>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1 flex-shrink-0">
+                            <button
+                              type="button"
+                              onClick={saveEdit}
+                              disabled={savingEdit || !editingName.trim()}
+                              aria-label="Save name"
+                              className="w-8 h-8 flex items-center justify-center rounded-md text-emerald-600 hover:text-emerald-700 hover:bg-emerald-500/10 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                            >
+                              <svg
+                                className="w-4 h-4"
+                                fill="none"
+                                viewBox="0 0 24 24"
+                                stroke="currentColor"
+                                strokeWidth={2}
+                              >
+                                <path
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                  d="M4.5 12.75l6 6 9-13.5"
+                                />
+                              </svg>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={cancelEdit}
+                              disabled={savingEdit}
+                              aria-label="Cancel rename"
+                              className="w-8 h-8 flex items-center justify-center rounded-md text-muted-foreground hover:text-foreground hover:bg-muted transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                            >
+                              <svg
+                                className="w-4 h-4"
+                                fill="none"
+                                viewBox="0 0 24 24"
+                                stroke="currentColor"
+                                strokeWidth={2}
+                              >
+                                <path
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                  d="M6 18L18 6M6 6l12 12"
+                                />
+                              </svg>
+                            </button>
                           </div>
                         </div>
-                      </label>
-                    ))}
+                      ) : (
+                        <div
+                          key={a.uuid}
+                          className="flex items-center gap-3 px-3 py-2 rounded-md border border-border hover:bg-muted/30 transition-colors"
+                        >
+                          <label className="flex items-center gap-3 flex-1 min-w-0 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={picked.has(a.uuid)}
+                              onChange={() => toggle(a.uuid)}
+                              className="w-4 h-4 cursor-pointer accent-foreground"
+                            />
+                            <span className="text-sm font-medium truncate">
+                              {a.name}
+                            </span>
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => startEdit(a)}
+                            disabled={submitting}
+                            aria-label={`Rename ${a.name}`}
+                            className="w-8 h-8 flex items-center justify-center rounded-md text-muted-foreground hover:text-foreground hover:bg-muted transition-colors cursor-pointer flex-shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
+                          >
+                            <svg
+                              className="w-4 h-4"
+                              fill="none"
+                              viewBox="0 0 24 24"
+                              stroke="currentColor"
+                              strokeWidth={1.8}
+                            >
+                              <path
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                d="M16.862 4.487l1.687-1.688a1.875 1.875 0 112.652 2.652L10.582 16.07a4.5 4.5 0 01-1.897 1.13L6 18l.8-2.685a4.5 4.5 0 011.13-1.897l8.932-8.931zm0 0L19.5 7.125"
+                              />
+                            </svg>
+                          </button>
+                        </div>
+                      ),
+                    )}
+                    {!noAnnotators && visible.length === 0 && (
+                      <p className="rounded-md border border-dashed border-border bg-muted/10 px-3 py-6 text-center text-sm text-muted-foreground">
+                        No annotators match your search
+                      </p>
+                    )}
+                    {noAnnotators && (
+                      <div className="rounded-md border border-dashed border-border bg-muted/10 px-3 py-6 flex flex-col items-center gap-3">
+                        <p className="text-sm text-muted-foreground">
+                          No annotators added yet
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => setAddOpen(true)}
+                          disabled={submitting}
+                          className="h-9 px-4 rounded-md text-sm font-medium border border-border bg-background hover:bg-muted/50 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                        >
+                          Add annotator
+                        </button>
+                      </div>
+                    )}
                   </>
                 )}
               </div>
             </div>
 
             {showEvaluatorChoice && (
-              <div className="space-y-2 md:col-span-2 flex flex-col min-h-0">
-                <label className="flex items-center gap-3 pr-3 pb-2 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={includeAllEvaluators}
-                    onChange={(e) => {
-                      const checked = e.target.checked;
-                      setIncludeAllEvaluators(checked);
-                      // Seed the explicit picks with everything so unchecking
-                      // "all" doesn't visually flip every card off at once.
-                      if (!checked && pickedEvaluators.size === 0) {
-                        setPickedEvaluators(
-                          new Set(evaluators.map((ev) => ev.uuid)),
-                        );
-                      }
-                    }}
-                    className="w-4 h-4 cursor-pointer accent-foreground"
-                  />
-                  <span className="text-sm font-medium">Show all labels</span>
-                </label>
-                <p className="text-xs text-muted-foreground">
-                  {includeAllEvaluators
-                    ? "All labels will be shown in the labelling jobs created"
-                    : "Pick one or more labels to show in the labelling jobs created"}
+              <div className="space-y-2 flex flex-col min-h-0">
+                <p className="text-xs font-medium text-muted-foreground">
+                  Labels
                 </p>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 overflow-y-auto pr-1 max-h-[50vh]">
-                  {evaluators.map((ev) => {
-                    const checked =
-                      includeAllEvaluators || pickedEvaluators.has(ev.uuid);
+                <p className="text-xs text-muted-foreground">
+                  Pick one or more labels to show in the labelling jobs created
+                </p>
+                {choosableEvaluators.length > 1 && (
+                  <label className="flex items-center gap-3 px-3 py-2 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={allEvaluatorsPicked}
+                      ref={(el) => {
+                        if (el)
+                          el.indeterminate =
+                            pickedEvaluators.size > 0 && !allEvaluatorsPicked;
+                      }}
+                      onChange={() =>
+                        setPickedEvaluators(
+                          pickedEvaluators.size > 0
+                            ? new Set()
+                            : new Set(choosableEvaluators.map((ev) => ev.uuid)),
+                        )
+                      }
+                      aria-label={
+                        pickedEvaluators.size > 0
+                          ? "Unselect all labels"
+                          : "Select all labels"
+                      }
+                      className="w-4 h-4 cursor-pointer accent-foreground"
+                    />
+                    <span className="text-xs font-medium text-muted-foreground">
+                      {pickedEvaluators.size > 0
+                        ? "Unselect all"
+                        : "Select all"}
+                    </span>
+                  </label>
+                )}
+                <div className="grid grid-cols-1 gap-2 overflow-y-auto pr-1 max-h-[50vh]">
+                  {choosableEvaluators.map((ev) => {
+                    const checked = pickedEvaluators.has(ev.uuid);
                     return (
                       <label
                         key={ev.uuid}
-                        className={`flex items-start gap-3 px-3 py-2 rounded-md border border-border transition-colors ${
-                          includeAllEvaluators
-                            ? "opacity-60 cursor-not-allowed"
-                            : "hover:bg-muted/30 cursor-pointer"
-                        }`}
+                        className="flex items-start gap-3 px-3 py-2 rounded-md border border-border hover:bg-muted/30 transition-colors cursor-pointer"
                       >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          disabled={includeAllEvaluators}
-                          onChange={() => toggleEvaluator(ev.uuid)}
-                          className="mt-0.5 w-4 h-4 accent-foreground cursor-pointer disabled:cursor-not-allowed"
-                        />
+                        <span className="flex h-5 items-center flex-shrink-0">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleEvaluator(ev.uuid)}
+                            className="w-4 h-4 accent-foreground cursor-pointer"
+                          />
+                        </span>
                         <div className="min-w-0 flex-1">
                           <div className="text-sm font-medium truncate">
                             {ev.name}
@@ -360,9 +657,73 @@ export function AssignAnnotatorsDialog({
                       </label>
                     );
                   })}
+                  {/* Always on, never a choice: a tool-call item is answered
+                      by this one and the backend adds it either way. */}
+                  {shownToolCallEvaluators.map((ev) => (
+                    <div
+                      key={ev.uuid}
+                      className="flex items-start gap-3 px-3 py-2 rounded-md border border-border bg-muted/30"
+                    >
+                      <span className="flex h-5 items-center flex-shrink-0">
+                        <input
+                          type="checkbox"
+                          checked
+                          disabled
+                          readOnly
+                          aria-label={`${ev.name} is always included`}
+                          className="w-4 h-4 accent-foreground cursor-not-allowed"
+                        />
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="text-sm font-medium truncate">
+                          {ev.name}
+                        </div>
+                        {ev.description && (
+                          <div className="text-xs text-muted-foreground line-clamp-2 mt-0.5">
+                            {ev.description}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ))}
                 </div>
               </div>
             )}
+
+            {/* Always its own column, beside annotators (and labels, when
+                the task has more than one label to pick between). */}
+            <div className="space-y-4 flex flex-col min-h-0">
+              <p className="text-xs font-medium text-muted-foreground">
+                Settings
+              </p>
+              <div className="space-y-5">
+                <SettingChoice
+                  label="Comments on each item"
+                  help="The box where annotators write notes about an item."
+                  name="comments-on-each-item"
+                  value={commentsEnabled ? "show" : "hide"}
+                  options={[
+                    { value: "show", label: "Show" },
+                    { value: "hide", label: "Do not show" },
+                  ]}
+                  disabled={submitting}
+                  onChange={(v) => setCommentsEnabled(v === "show")}
+                />
+                <SettingChoice<ReasoningMode>
+                  label="Reasoning on each label"
+                  help="The box where annotators explain the score they gave."
+                  name="reasoning-on-each-label"
+                  value={reasoningMode}
+                  options={[
+                    { value: "optional", label: "Optional" },
+                    { value: "required", label: "Required" },
+                    { value: "hidden", label: "Do not show" },
+                  ]}
+                  disabled={submitting}
+                  onChange={setReasoningMode}
+                />
+              </div>
+            </div>
           </div>
 
           {submitError && (
@@ -387,6 +748,14 @@ export function AssignAnnotatorsDialog({
             {submitting ? "Assigning..." : "Assign"}
           </button>
         </div>
+
+        <AddAnnotatorDialog
+          isOpen={addOpen}
+          onClose={() => setAddOpen(false)}
+          onCreate={async (name) => {
+            handleAnnotatorAdded(await createAnnotator(accessToken, name));
+          }}
+        />
       </div>
     </div>
   );

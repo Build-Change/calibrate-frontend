@@ -1,5 +1,5 @@
 import React from "react";
-import { render, screen, setupUser } from "@/test-utils";
+import { cleanup, render, screen, setupUser } from "@/test-utils";
 
 // AnnotationJobView pulls in canvas-confetti and backend API helpers that
 // are irrelevant to this presentational view; stub ItemPane with a simple
@@ -10,7 +10,26 @@ jest.mock("../AnnotationJobView", () => ({
   ItemPane: ({ item }: { item: { uuid: string } }) => (
     <div data-testid="item-pane">{item.uuid}</div>
   ),
+  itemPaneHasOwnPadding: (taskType: string) =>
+    taskType === "llm" || taskType === "conversation",
 }));
+
+// The evaluator pill row opens EvaluatorPreviewModal, which fetches the
+// evaluator's own judging details. Mocked the same way
+// EvaluatorPromptPreview.test.tsx and EvaluatorPreviewModal.test.tsx do.
+jest.mock("../../../hooks", () => ({
+  ...jest.requireActual("../../../hooks"),
+  useAccessToken: () => "tok",
+}));
+
+jest.mock("../../../lib/evaluatorApi", () => ({
+  ...jest.requireActual("../../../lib/evaluatorApi"),
+  fetchEvaluatorDetail: jest.fn(),
+}));
+
+jest.mock("../../../lib/reportError", () => ({ reportError: jest.fn() }));
+
+import { fetchEvaluatorDetail } from "@/lib/evaluatorApi";
 
 import {
   EvaluatorRunDetailView,
@@ -28,6 +47,7 @@ import {
   computeInterAnnotatorAgreement,
   computeEvaluatorHumanAgreement,
   isBelowFullEvaluatorAgreement,
+  summariseEvaluatorRuns,
   agreementExportCell,
   extractEvaluatorVariables,
   exportInputCols,
@@ -471,6 +491,118 @@ describe("annotatorDisplayName", () => {
   });
 });
 
+describe("summariseEvaluatorRuns", () => {
+  const row = (
+    overrides: Partial<EvaluatorRunRow> = {},
+  ): EvaluatorRunRow => ({
+    uuid: "r",
+    job_id: "j",
+    item_id: "i",
+    evaluator_id: "ev-1",
+    evaluator_version_id: "ver-1",
+    value: { value: true },
+    status: "completed",
+    created_at: "",
+    completed_at: "",
+    ...overrides,
+  });
+  const binaryEv: JobEvaluator = { uuid: "ev-1", name: "E", output_type: "binary" };
+  const ratingEv: JobEvaluator = {
+    uuid: "ev-1",
+    name: "E",
+    output_type: "rating",
+    scale_min: 1,
+    scale_max: 5,
+  };
+  const key = { evaluator_id: "ev-1", evaluator_version_id: "ver-1" };
+
+  it("returns the share of true values for a binary evaluator", () => {
+    const out = summariseEvaluatorRuns(
+      [
+        row({ uuid: "a", value: { value: true } }),
+        row({ uuid: "b", value: { value: false } }),
+        row({ uuid: "c", value: { value: true } }),
+        row({ uuid: "d", value: { value: true } }),
+      ],
+      key,
+      binaryEv,
+    );
+    expect(out).toEqual({
+      label: "Score",
+      value: "75%",
+      title: "Correct on 3 of 4 items",
+      ratio: 0.75,
+    });
+  });
+
+  it("names the evaluator's custom true label in the hover text", () => {
+    const out = summariseEvaluatorRuns([row()], key, {
+      ...binaryEv,
+      output_config: {
+        scale: [
+          { value: true, name: "Passed" },
+          { value: false, name: "Failed" },
+        ],
+      },
+    });
+    expect(out?.label).toBe("Score");
+    expect(out?.title).toBe("Passed on 1 of 1 item");
+  });
+
+  it("averages the scores for a rating evaluator and shows the scale max", () => {
+    const out = summariseEvaluatorRuns(
+      [
+        row({ uuid: "a", value: { value: 4 } }),
+        row({ uuid: "b", value: { value: 3 } }),
+      ],
+      key,
+      ratingEv,
+    );
+    expect(out).toEqual({
+      label: "Score",
+      value: "3.5 / 5",
+      title: "Average across 2 items",
+      ratio: 0.625,
+    });
+  });
+
+  it("drops the scale max when the evaluator has none", () => {
+    const out = summariseEvaluatorRuns(
+      [row({ value: { value: 2 } })],
+      key,
+      { ...ratingEv, scale_max: null },
+    );
+    expect(out?.value).toBe("2");
+    expect(out?.title).toBe("Average across 1 item");
+    // No scale max, so there is no position to colour the number by.
+    expect(out?.ratio).toBeNull();
+  });
+
+  it("ignores runs from other evaluators and other versions", () => {
+    const out = summariseEvaluatorRuns(
+      [
+        row({ uuid: "a", value: { value: true } }),
+        row({ uuid: "b", evaluator_id: "other", value: { value: false } }),
+        row({ uuid: "c", evaluator_version_id: "ver-2", value: { value: false } }),
+      ],
+      key,
+      binaryEv,
+    );
+    expect(out?.value).toBe("100%");
+    expect(out?.title).toBe("Correct on 1 of 1 item");
+  });
+
+  it("returns null when the evaluator produced no usable values", () => {
+    expect(
+      summariseEvaluatorRuns([row({ value: null })], key, binaryEv),
+    ).toBeNull();
+    expect(
+      summariseEvaluatorRuns([row({ value: { value: true } })], key, ratingEv),
+    ).toBeNull();
+    expect(summariseEvaluatorRuns([], key, binaryEv)).toBeNull();
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Fixtures for component tests
 // ---------------------------------------------------------------------------
@@ -600,6 +732,36 @@ describe("EvaluatorRunDetailView", () => {
     );
     expect(screen.getByText("Share!")).toBeInTheDocument();
     expect(screen.queryByText("Completed")).not.toBeInTheDocument();
+  });
+
+  it("counts the items already scored while the run is still going", () => {
+    render(
+      <EvaluatorRunDetailView
+        job={makeJob({
+          status: "in_progress",
+          completed_at: null,
+          runs: [makeRun({ item_id: "item-1" })],
+        })}
+        task={makeTask()}
+        versionLabels={{}}
+      />,
+    );
+    expect(screen.getByText("In progress")).toBeInTheDocument();
+    expect(screen.getByText("1/2")).toBeInTheDocument();
+    // The finished item is marked done in the item strip; the other is not.
+    expect(screen.getAllByTitle("Item 1 (completed)").length).toBeGreaterThan(0);
+    expect(screen.getAllByTitle("Item 2").length).toBeGreaterThan(0);
+  });
+
+  it("hides the scored count once the run is completed", () => {
+    render(
+      <EvaluatorRunDetailView
+        job={makeJob({ runs: [makeRun({ item_id: "item-1" })] })}
+        task={makeTask()}
+        versionLabels={{}}
+      />,
+    );
+    expect(screen.queryByText("1/2")).not.toBeInTheDocument();
   });
 
   it("renders topError banner", () => {
@@ -751,22 +913,517 @@ describe("EvaluatorRunDetailView", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("renders the top-level evaluator pill row (linked) when no agreement cards will render", () => {
+  // -------------------------------------------------------------------------
+  // Value filter ("Show items scored ...")
+  // -------------------------------------------------------------------------
+
+  // Value rows share their text with the item-strip buttons ("2"), so pick
+  // the one that carries a pressed state.
+  const valueOption = (label: string) => {
+    const matches = screen
+      .getAllByRole("button")
+      .filter(
+        (b) =>
+          b.hasAttribute("aria-pressed") && b.textContent?.trim() === label,
+      );
+    expect(matches).toHaveLength(1);
+    return matches[0];
+  };
+
+  // The evaluator rows in the picker read "<name>›".
+  const evaluatorRow = (name: string) => {
+    const matches = screen
+      .getAllByRole("button")
+      .filter((b) => b.textContent === `${name}›`);
+    expect(matches).toHaveLength(1);
+    return matches[0];
+  };
+
+  const addFilter = async (
+    user: ReturnType<typeof setupUser>,
+    evaluatorName: string,
+    valueLabel: string,
+  ) => {
+    await user.click(screen.getByRole("button", { name: "+ Add filter" }));
+    await user.click(evaluatorRow(evaluatorName));
+    await user.click(valueOption(valueLabel));
+  };
+
+  // item-1 scores 5 (rating) / true (binary); item-2 scores 2 / false.
+  function makeValueFilterJob(overrides: Partial<EvaluatorRunJob> = {}) {
+    return makeJob({
+      evaluators: [evaluatorBinary, evaluatorRating],
+      runs: [
+        makeRun({ uuid: "r1", item_id: "item-1", value: { value: true } }),
+        makeRun({ uuid: "r2", item_id: "item-2", value: { value: false } }),
+        makeRun({
+          uuid: "r3",
+          item_id: "item-1",
+          evaluator_id: "ev-rate",
+          evaluator_version_id: "v-rate-1",
+          value: { value: 5 },
+        }),
+        makeRun({
+          uuid: "r4",
+          item_id: "item-2",
+          evaluator_id: "ev-rate",
+          evaluator_version_id: "v-rate-1",
+          value: { value: 2 },
+        }),
+      ],
+      ...overrides,
+    });
+  }
+
+  it("stops applying a filter when the bar goes away", async () => {
+    // The page keeps this component when you move between runs, so a
+    // filter picked on a finished run can arrive at one still running.
+    // With no bar to clear it, it must not keep hiding items.
+    const user = setupUser();
+    const { rerender } = render(
+      <EvaluatorRunDetailView
+        job={makeValueFilterJob()}
+        task={makeTask()}
+        versionLabels={{}}
+      />,
+    );
+    await addFilter(user, "Rating Evaluator", "2");
+    expect(screen.getByText("Item 1 of 1")).toBeInTheDocument();
+
+    rerender(
+      <EvaluatorRunDetailView
+        job={makeValueFilterJob({ status: "in_progress" })}
+        task={makeTask()}
+        versionLabels={{}}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "+ Add filter" })).toBeNull();
+    expect(screen.getByText("Item 1 of 2")).toBeInTheDocument();
+  });
+
+  it("ignores a filter for an evaluator the run does not have", async () => {
+    // Same carry-over, but between two finished runs with different
+    // evaluators. An unusable filter draws no tag, so it must not filter.
+    const user = setupUser();
+    const { rerender } = render(
+      <EvaluatorRunDetailView
+        job={makeValueFilterJob()}
+        task={makeTask()}
+        versionLabels={{}}
+      />,
+    );
+    await addFilter(user, "Rating Evaluator", "2");
+    expect(screen.getByText("Item 1 of 1")).toBeInTheDocument();
+
+    rerender(
+      <EvaluatorRunDetailView
+        job={makeValueFilterJob({ evaluators: [evaluatorBinary] })}
+        task={makeTask()}
+        versionLabels={{}}
+      />,
+    );
+    expect(screen.getByText("Item 1 of 2")).toBeInTheDocument();
+    expect(screen.queryByText(/Rating Evaluator is/)).toBeNull();
+  });
+
+  it("does not offer the filter while the run is still going", () => {
+    // Scores arrive as the run works through the items, so there is
+    // nothing to filter by yet.
+    render(
+      <EvaluatorRunDetailView
+        job={makeValueFilterJob({ status: "in_progress" })}
+        task={makeTask()}
+        versionLabels={{}}
+      />,
+    );
+    expect(
+      screen.queryByRole("button", { name: "+ Add filter" }),
+    ).toBeNull();
+  });
+
+  it("narrows the items to those a rating evaluator scored at the picked level", async () => {
+    const user = setupUser();
+    render(
+      <EvaluatorRunDetailView
+        job={makeValueFilterJob()}
+        task={makeTask()}
+        versionLabels={{}}
+      />,
+    );
+    expect(screen.getByText("Item 1 of 2")).toBeInTheDocument();
+    await addFilter(user, "Rating Evaluator", "2");
+    expect(screen.getByText("Item 1 of 1")).toBeInTheDocument();
+    expect(screen.getByText("Item Two")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Rating Evaluator is 2" }),
+    ).toBeInTheDocument();
+  });
+
+  it("keeps each item's original number when the value filter hides earlier items", async () => {
+    const user = setupUser();
+    render(
+      <EvaluatorRunDetailView
+        job={makeValueFilterJob()}
+        task={makeTask()}
+        versionLabels={{}}
+      />,
+    );
+    await addFilter(user, "Binary Evaluator", "Wrong");
+    // Only item-2 is left, and it keeps its original number 2.
+    expect(screen.getByText("Item 1 of 1")).toBeInTheDocument();
+    expect(screen.getAllByTitle(/^Item 2/).length).toBeGreaterThan(0);
+    expect(screen.queryByTitle(/^Item 1/)).not.toBeInTheDocument();
+  });
+
+  it("shows a plain message when no item matches the value filter", async () => {
+    const user = setupUser();
+    render(
+      <EvaluatorRunDetailView
+        job={makeValueFilterJob()}
+        task={makeTask()}
+        versionLabels={{}}
+      />,
+    );
+    await addFilter(user, "Rating Evaluator", "3");
+    expect(screen.getByText("No items match this filter.")).toBeInTheDocument();
+  });
+
+  it("keeps only the items that satisfy both of two active filters", async () => {
+    const user = setupUser();
+    render(
+      <EvaluatorRunDetailView
+        job={makeValueFilterJob()}
+        task={makeTask()}
+        versionLabels={{}}
+      />,
+    );
+    // item-2 is the only one scored Wrong and 2.
+    await addFilter(user, "Binary Evaluator", "Wrong");
+    await addFilter(user, "Rating Evaluator", "2");
+    expect(screen.getByText("Item 1 of 1")).toBeInTheDocument();
+    expect(screen.getByText("Item Two")).toBeInTheDocument();
+  });
+
+  it("drops every item when the two active filters point at different items", async () => {
+    const user = setupUser();
+    render(
+      <EvaluatorRunDetailView
+        job={makeValueFilterJob()}
+        task={makeTask()}
+        versionLabels={{}}
+      />,
+    );
+    // item-1 is Correct and scored 5; item-2 is Wrong and scored 2. Asking
+    // for Correct and 2 together leaves nothing.
+    await addFilter(user, "Binary Evaluator", "Correct");
+    expect(screen.getByText("Item 1 of 1")).toBeInTheDocument();
+    await addFilter(user, "Rating Evaluator", "2");
+    expect(screen.getByText("No items match this filter.")).toBeInTheDocument();
+  });
+
+  it("widens the list again when one of two tags is removed", async () => {
+    const user = setupUser();
+    render(
+      <EvaluatorRunDetailView
+        job={makeValueFilterJob()}
+        task={makeTask()}
+        versionLabels={{}}
+      />,
+    );
+    await addFilter(user, "Binary Evaluator", "Correct");
+    await addFilter(user, "Rating Evaluator", "2");
+    expect(screen.getByText("No items match this filter.")).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: "Remove Rating Evaluator is 2" }),
+    );
+    // Only the Correct filter is left, so item-1 comes back.
+    expect(screen.getByText("Item 1 of 1")).toBeInTheDocument();
+    expect(screen.getByText("Item One")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Rating Evaluator is 2" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("offers Clear all only once two tags are active, and it removes both", async () => {
+    const user = setupUser();
+    render(
+      <EvaluatorRunDetailView
+        job={makeValueFilterJob()}
+        task={makeTask()}
+        versionLabels={{}}
+      />,
+    );
+    await addFilter(user, "Binary Evaluator", "Wrong");
+    expect(
+      screen.queryByRole("button", { name: "Clear all" }),
+    ).not.toBeInTheDocument();
+    await addFilter(user, "Rating Evaluator", "2");
+    await user.click(screen.getByRole("button", { name: "Clear all" }));
+    expect(screen.getByText("Item 1 of 2")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Clear all" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Binary Evaluator is Wrong" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("reads 'or' on a tag with two values and a count past that", async () => {
+    const user = setupUser();
+    render(
+      <EvaluatorRunDetailView
+        job={makeValueFilterJob()}
+        task={makeTask()}
+        versionLabels={{}}
+      />,
+    );
+    await addFilter(user, "Binary Evaluator", "Correct");
+    await user.click(valueOption("Wrong"));
+    expect(
+      screen.getByRole("button", { name: "Binary Evaluator is Correct or Wrong" }),
+    ).toBeInTheDocument();
+    // Both items are back, since each scored one of the two.
+    expect(screen.getByText("Item 1 of 2")).toBeInTheDocument();
+
+    await addFilter(user, "Rating Evaluator", "2");
+    await user.click(valueOption("3"));
+    await user.click(valueOption("5"));
+    expect(
+      screen.getByRole("button", { name: "Rating Evaluator is 3 of 5 scores" }),
+    ).toBeInTheDocument();
+  });
+
+  it("combines the value filter with 'Show disagreements only'", async () => {
+    const user = setupUser();
+    // item-1 disagrees, item-2 does not.
+    const job = makeValueFilterJob({
+      human_agreement: {
+        evaluators: [
+          {
+            evaluator_id: "ev-bin",
+            evaluator_version_id: "v-bin-1",
+            agreement: 0.5,
+            pair_count: 1,
+            item_count: 1,
+          },
+        ],
+        items: [
+          {
+            item_id: "item-1",
+            annotator_count: 1,
+            evaluators: [
+              {
+                evaluator_id: "ev-bin",
+                agreement: 0,
+                pair_count: 1,
+                human_annotations: [
+                  {
+                    annotation_id: "a1",
+                    annotator_id: "ann1",
+                    annotator_name: "Annotator One",
+                    job_id: "job-1",
+                    value: { value: false },
+                    updated_at: "",
+                  },
+                ],
+              },
+            ],
+          },
+          { item_id: "item-2", annotator_count: 0, evaluators: [] },
+        ],
+      },
+    });
+    render(
+      <EvaluatorRunDetailView job={job} task={makeTask()} versionLabels={{}} />,
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Show disagreements only" }),
+    );
+    expect(screen.getByText("Item 1 of 1")).toBeInTheDocument();
+    // item-1 is the only disagreement, and it scored Correct, so asking for
+    // Wrong leaves nothing.
+    await addFilter(user, "Binary Evaluator", "Wrong");
+    expect(screen.getByText("No items match this filter.")).toBeInTheDocument();
+    // Correct keeps it.
+    await user.click(valueOption("Correct"));
+    await user.click(valueOption("Wrong"));
+    expect(screen.getByText("Item One")).toBeInTheDocument();
+    expect(screen.getByText("Item 1 of 1")).toBeInTheDocument();
+  });
+
+  it("puts both filters in the address bar and reopens with them on", async () => {
+    const user = setupUser();
+    render(
+      <EvaluatorRunDetailView
+        job={makeValueFilterJob()}
+        task={makeTask()}
+        versionLabels={{}}
+      />,
+    );
+    await addFilter(user, "Binary Evaluator", "Correct");
+    expect(window.location.search).toBe(
+      `?${encodeURIComponent("scores")}=${encodeURIComponent("ev-bin:true")}`,
+    );
+
+    // Same address, opened fresh: the filter is still on.
+    cleanup();
+    render(
+      <EvaluatorRunDetailView
+        job={makeValueFilterJob()}
+        task={makeTask()}
+        versionLabels={{}}
+      />,
+    );
+    expect(screen.getByText("Item 1 of 1")).toBeInTheDocument();
+    expect(screen.getByText("Item One")).toBeInTheDocument();
+  });
+
+  it("keeps the disagreements toggle in the address bar", async () => {
+    const user = setupUser();
+    const job = makeValueFilterJob({
+      human_agreement: {
+        evaluators: [],
+        items: [
+          {
+            item_id: "item-1",
+            annotator_count: 1,
+            evaluators: [
+              {
+                evaluator_id: "ev-bin",
+                agreement: 0,
+                pair_count: 1,
+                human_annotations: [
+                  {
+                    annotation_id: "a1",
+                    annotator_id: "ann1",
+                    annotator_name: "Annotator One",
+                    job_id: "job-1",
+                    value: { value: false },
+                    updated_at: "",
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    });
+    render(
+      <EvaluatorRunDetailView job={job} task={makeTask()} versionLabels={{}} />,
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Show disagreements only" }),
+    );
+    expect(window.location.search).toBe("?disagreements=1");
+
+    cleanup();
+    render(
+      <EvaluatorRunDetailView job={job} task={makeTask()} versionLabels={{}} />,
+    );
+    expect(
+      await screen.findByRole("button", { name: "Showing disagreements only" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Item 1 of 1")).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", { name: "Showing disagreements only" }),
+    );
+    expect(window.location.search).toBe("");
+  });
+
+  it("ignores a disagreements link on a run that has none", () => {
+    // No button to turn it off here, so it must not hide the items or the
+    // evaluator cards inside them.
+    window.history.replaceState(null, "", "/run?disagreements=1");
+    render(
+      <EvaluatorRunDetailView
+        job={makeValueFilterJob()}
+        task={makeTask()}
+        versionLabels={{}}
+      />,
+    );
+    expect(
+      screen.queryByRole("button", { name: /disagreements only/ }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("Item 1 of 2")).toBeInTheDocument();
+    expect(
+      screen.queryByText(
+        "All evaluators agree with human annotations on this item.",
+      ),
+    ).not.toBeInTheDocument();
+  });
+
+  it("does not render the filter toolbar when no evaluator can be filtered on", () => {
+    const job = makeJob({
+      // A rating evaluator with no bounds offers no values to pick.
+      evaluators: [{ ...evaluatorRating, scale_min: null, scale_max: null }],
+      runs: [],
+    });
+    render(
+      <EvaluatorRunDetailView job={job} task={makeTask()} versionLabels={{}} />,
+    );
+    expect(
+      screen.queryByRole("button", { name: "+ Add filter" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("renders the top-level evaluator pill row as a button (linked) when no agreement cards will render", () => {
     const job = makeJob({ runs: [], items: [] });
     render(
       <EvaluatorRunDetailView job={job} task={makeTask()} versionLabels={{ "v-bin-1": "v1" }} linkEvaluators />,
     );
-    const link = screen.getByRole("link", { name: /Binary Evaluator/i });
-    expect(link).toHaveAttribute("href", "/evaluators/ev-bin");
+    expect(
+      screen.getByRole("button", { name: /Binary Evaluator/i }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /Binary Evaluator/i })).not.toBeInTheDocument();
     expect(screen.getByText("v1")).toBeInTheDocument();
   });
 
-  it("renders the top-level evaluator pill row as plain text when linkEvaluators=false", () => {
+  it("opens the evaluator preview modal when the linked pill is clicked", async () => {
+    const mockFetch = fetchEvaluatorDetail as jest.Mock;
+    mockFetch.mockResolvedValue({
+      uuid: "ev-bin",
+      name: "Binary Evaluator",
+      description: null,
+      output_type: "binary" as const,
+      evaluator_type: "llm",
+      live_version_index: 0,
+      versions: [
+        {
+          uuid: "v-bin-1",
+          version_number: 1,
+          judge_model: "google/gemini-2.5-flash",
+          system_prompt: "Judge whether the reply is correct.",
+          output_config: null,
+          variables: null,
+        },
+      ],
+    });
+    const user = setupUser();
+    const job = makeJob({ runs: [], items: [] });
+    render(
+      <EvaluatorRunDetailView job={job} task={makeTask()} versionLabels={{ "v-bin-1": "v1" }} linkEvaluators />,
+    );
+
+    await user.click(screen.getByRole("button", { name: /Binary Evaluator/i }));
+
+    expect(
+      screen.getByRole("heading", { name: "Binary Evaluator" }),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByText("Judge whether the reply is correct."),
+    ).toBeInTheDocument();
+  });
+
+  it("renders the top-level evaluator pill row as plain text (no button, no modal) when linkEvaluators=false", () => {
     const job = makeJob({ runs: [], items: [] });
     render(
       <EvaluatorRunDetailView job={job} task={makeTask()} versionLabels={{}} linkEvaluators={false} />,
     );
     expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /Binary Evaluator/i }),
+    ).not.toBeInTheDocument();
     expect(screen.getByText("Binary Evaluator")).toBeInTheDocument();
   });
 
@@ -782,7 +1439,7 @@ describe("EvaluatorRunDetailView", () => {
     expect(screen.getByText("—")).toBeInTheDocument();
   });
 
-  it("shows the 'no human labels yet' banner when agreement data exists but is empty", () => {
+  it("marks each evaluator that has no human labels yet", () => {
     const job = makeJob({
       runs: [makeRun()],
       human_agreement: {
@@ -796,8 +1453,8 @@ describe("EvaluatorRunDetailView", () => {
       <EvaluatorRunDetailView job={job} task={makeTask()} versionLabels={{}} />,
     );
     expect(
-      screen.getByText(/No human labels found on the items in this run yet/),
-    ).toBeInTheDocument();
+      screen.getAllByLabelText(/No human labels for this evaluator yet/).length,
+    ).toBeGreaterThan(0);
   });
 
   it("renders human agreement stat cards when agreement data is present", () => {
@@ -837,6 +1494,101 @@ describe("EvaluatorRunDetailView", () => {
     );
     expect(screen.getByText("Human agreement")).toBeInTheDocument();
     expect(screen.getByText("80%")).toBeInTheDocument();
+  });
+
+  it("shows each evaluator's summarised value across the items", () => {
+    const job = makeJob({
+      runs: [
+        makeRun({ uuid: "r1", item_id: "item-1", value: { value: true } }),
+        makeRun({ uuid: "r2", item_id: "item-2", value: { value: false } }),
+      ],
+    });
+    render(
+      <EvaluatorRunDetailView job={job} task={makeTask()} versionLabels={{}} />,
+    );
+    const stat = screen.getByTitle("Correct on 1 of 2 items");
+    expect(stat).toHaveTextContent("Score");
+    expect(stat).toHaveTextContent("50%");
+  });
+
+  it("shows the summarised value even when there are no human labels yet", () => {
+    const job = makeJob({
+      human_agreement: undefined,
+      runs: [makeRun({ value: { value: true } })],
+    });
+    render(
+      <EvaluatorRunDetailView job={job} task={makeTask()} versionLabels={{}} />,
+    );
+    expect(screen.getByText("100%")).toBeInTheDocument();
+    expect(
+      screen.getAllByLabelText(/No human labels for this evaluator yet/).length,
+    ).toBeGreaterThan(0);
+    // Nothing to compare against yet, so the card leaves the human agreement
+    // column out instead of showing an empty one.
+    expect(screen.queryByText("Human agreement")).not.toBeInTheDocument();
+    expect(screen.queryByText("—")).not.toBeInTheDocument();
+  });
+
+  it("marks only the evaluators that have no human labels yet", () => {
+    const job = makeJob({
+      evaluators: [
+        evaluatorBinary,
+        { ...evaluatorRating, uuid: "ev-rate", name: "Rating Evaluator" },
+      ],
+      runs: [makeRun({ value: { value: true } })],
+      human_agreement: {
+        evaluators: [
+          {
+            evaluator_id: "ev-bin",
+            evaluator_version_id: "v-bin-1",
+            agreement: 0.9,
+            pair_count: 2,
+            item_count: 1,
+          },
+          {
+            evaluator_id: "ev-rate",
+            evaluator_version_id: "v-rate-1",
+            agreement: null,
+            pair_count: 0,
+            item_count: 0,
+          },
+        ],
+        items: [],
+      },
+    });
+    render(
+      <EvaluatorRunDetailView job={job} task={makeTask()} versionLabels={{}} />,
+    );
+    // Exactly one of the two evaluators is unlabelled, so exactly one mark.
+    expect(
+      screen.getAllByLabelText(/No human labels for this evaluator yet/),
+    ).toHaveLength(1);
+    // The labelled evaluator still shows its agreement number.
+    expect(screen.getByText("90%")).toBeInTheDocument();
+  });
+
+  it("shows no mark once every evaluator has human labels", () => {
+    const job = makeJob({
+      runs: [makeRun()],
+      human_agreement: {
+        evaluators: [
+          {
+            evaluator_id: "ev-bin",
+            evaluator_version_id: "v-bin-1",
+            agreement: 1,
+            pair_count: 2,
+            item_count: 1,
+          },
+        ],
+        items: [],
+      },
+    });
+    render(
+      <EvaluatorRunDetailView job={job} task={makeTask()} versionLabels={{}} />,
+    );
+    expect(
+      screen.queryByLabelText(/No human labels for this evaluator yet/),
+    ).not.toBeInTheDocument();
   });
 
   it("does not render the human agreement summary while the job is still in progress", () => {
@@ -960,6 +1712,75 @@ describe("EvaluatorRunDetailView", () => {
     expect(screen.getByText("Binary Evaluator v1")).toBeInTheDocument();
     expect(screen.queryByRole("link")).not.toBeInTheDocument();
   });
+
+  describe("reporting the items on screen", () => {
+    // The disagreement toggle and the filter share one strip. Its own class
+    // list is what tells it apart from the rows around it.
+    const filterStrips = () =>
+      document.querySelectorAll("div.py-2\\.5.flex-wrap");
+
+    // No disagreements, and a rating evaluator with no bounds offers no
+    // values to filter on, so nothing draws the strip.
+    const jobWithNoFilters = () =>
+      makeJob({
+        evaluators: [{ ...evaluatorRating, scale_min: null, scale_max: null }],
+        runs: [],
+      });
+
+    const uuidsFromLastCall = (fn: jest.Mock) =>
+      fn.mock.calls.at(-1)![0].map((it: { uuid: string }) => it.uuid);
+
+    it("reports every item when nothing is filtered out", () => {
+      const onVisibleItemsChange = jest.fn();
+      render(
+        <EvaluatorRunDetailView
+          job={jobWithNoFilters()}
+          task={makeTask()}
+          versionLabels={{}}
+          onVisibleItemsChange={onVisibleItemsChange}
+        />,
+      );
+      expect(uuidsFromLastCall(onVisibleItemsChange)).toEqual([
+        "item-1",
+        "item-2",
+      ]);
+    });
+
+    it("reports the narrowed list when a value filter is applied", async () => {
+      const user = setupUser();
+      const onVisibleItemsChange = jest.fn();
+      render(
+        <EvaluatorRunDetailView
+          job={makeValueFilterJob()}
+          task={makeTask()}
+          versionLabels={{}}
+          onVisibleItemsChange={onVisibleItemsChange}
+        />,
+      );
+      expect(uuidsFromLastCall(onVisibleItemsChange)).toEqual([
+        "item-1",
+        "item-2",
+      ]);
+
+      await addFilter(user, "Binary Evaluator", "Correct");
+
+      expect(screen.getByText("Item 1 of 1")).toBeInTheDocument();
+      expect(uuidsFromLastCall(onVisibleItemsChange)).toEqual(["item-1"]);
+    });
+
+    it("draws no filter strip when there is nothing to filter on", () => {
+      render(
+        <EvaluatorRunDetailView
+          job={jobWithNoFilters()}
+          task={makeTask()}
+          versionLabels={{}}
+          onVisibleItemsChange={jest.fn()}
+        />,
+      );
+      expect(screen.getByText("Item 1 of 2")).toBeInTheDocument();
+      expect(filterStrips()).toHaveLength(0);
+    });
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1062,6 +1883,154 @@ describe("EvaluatorResultsPane", () => {
     );
     expect(screen.getByText("Binary Evaluator")).toBeInTheDocument();
     expect(screen.getByText("Correct")).toBeInTheDocument();
+  });
+
+  it("says the judge did not run when the result is a skip", () => {
+    render(
+      <EvaluatorResultsPane
+        {...baseProps}
+        evaluators={[{ evaluator_id: "ev-bin", evaluator_version_id: "v-bin-1" }]}
+        runs={[makeRun({ value: { skipped: true } })]}
+      />,
+    );
+    expect(screen.getByText("Binary Evaluator")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /This item evaluates one or more tool calls, which only supports human review today\./,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("No result recorded for this item."),
+    ).not.toBeInTheDocument();
+  });
+
+  it("hides an optional evaluator with no human label and no score", () => {
+    render(
+      <EvaluatorResultsPane
+        {...baseProps}
+        evaluators={[
+          {
+            evaluator_id: "ev-bin",
+            evaluator_version_id: "v-bin-1",
+            is_optional: true,
+          },
+        ]}
+        runs={[]}
+      />,
+    );
+    expect(screen.queryByText("Binary Evaluator")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("No result recorded for this item."),
+    ).not.toBeInTheDocument();
+  });
+
+  it("shows an optional evaluator that a run scored but nobody labelled", () => {
+    render(
+      <EvaluatorResultsPane
+        {...baseProps}
+        evaluators={[
+          {
+            evaluator_id: "ev-bin",
+            evaluator_version_id: "v-bin-1",
+            is_optional: true,
+          },
+        ]}
+        runs={[makeRun()]}
+      />,
+    );
+    expect(screen.getByText("Binary Evaluator")).toBeInTheDocument();
+    expect(screen.getByText("Correct")).toBeInTheDocument();
+  });
+
+  it("shows an optional evaluator that a person labelled but no run scored", () => {
+    render(
+      <EvaluatorResultsPane
+        {...baseProps}
+        evaluators={[
+          {
+            evaluator_id: "ev-bin",
+            evaluator_version_id: "v-bin-1",
+            is_optional: true,
+          },
+        ]}
+        runs={[makeRun({ value: { value: null } })]}
+        humanAgreementForItem={{
+          item_id: "item-1",
+          annotator_count: 1,
+          evaluators: [
+            {
+              evaluator_id: "ev-bin",
+              agreement: 1,
+              pair_count: 1,
+              human_annotations: [
+                {
+                  annotation_id: "ann-a1",
+                  annotator_id: "a1",
+                  annotator_name: "Alice",
+                  job_id: "job-1",
+                  value: { value: true },
+                  updated_at: "",
+                },
+              ],
+            },
+          ],
+        }}
+      />,
+    );
+    expect(screen.getByText("Binary Evaluator")).toBeInTheDocument();
+  });
+
+  it("keeps an optional evaluator whose only run score is a No", () => {
+    render(
+      <EvaluatorResultsPane
+        {...baseProps}
+        evaluators={[
+          {
+            evaluator_id: "ev-bin",
+            evaluator_version_id: "v-bin-1",
+            is_optional: true,
+          },
+        ]}
+        runs={[makeRun({ value: { value: false } })]}
+      />,
+    );
+    expect(screen.getByText("Binary Evaluator")).toBeInTheDocument();
+    expect(screen.getByText("Wrong")).toBeInTheDocument();
+  });
+
+  it("says so when every evaluator on the item could be skipped and none was answered", () => {
+    render(
+      <EvaluatorResultsPane
+        {...baseProps}
+        evaluators={[
+          {
+            evaluator_id: "ev-bin",
+            evaluator_version_id: "v-bin-1",
+            is_optional: true,
+          },
+        ]}
+        runs={[]}
+      />,
+    );
+    expect(
+      screen.getByText(
+        "Every evaluator on this item could be skipped, and none was answered or scored.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("keeps a required evaluator with nothing on it", () => {
+    render(
+      <EvaluatorResultsPane
+        {...baseProps}
+        evaluators={[{ evaluator_id: "ev-bin", evaluator_version_id: "v-bin-1" }]}
+        runs={[]}
+      />,
+    );
+    expect(screen.getByText("Binary Evaluator")).toBeInTheDocument();
+    expect(
+      screen.getByText("No result recorded for this item."),
+    ).toBeInTheDocument();
   });
 
   it("shows disagreements-only empty state", () => {
@@ -1377,5 +2346,77 @@ describe("ItemDetailPane", () => {
     expect(screen.getByTestId("item-pane")).toHaveTextContent("item-1");
     expect(screen.getByText("Desc here")).toBeInTheDocument();
     expect(screen.getByText("Binary Evaluator")).toBeInTheDocument();
+  });
+
+  const renderWithType = (taskType: "llm" | "conversation" | "stt") =>
+    render(
+      <ItemDetailPane
+        item={{ id: 0, uuid: "item-1", task_id: "task-1", payload: {}, created_at: "", deleted_at: null }}
+        taskType={taskType}
+        evaluators={[]}
+        evaluatorNamesById={{}}
+        getJobEvaluator={() => null}
+        runs={[]}
+        versionLabels={{}}
+        jobStatus="completed"
+        humanAgreementForItem={null}
+        evaluatorVariablesByEvaluatorId={{}}
+      />,
+    );
+
+  it.each(["llm", "conversation"] as const)(
+    "drops the left pane's top padding for %s items so the sticky toggle sits flush",
+    (taskType) => {
+      renderWithType(taskType);
+      const pane = screen.getByTestId("item-detail-left-pane");
+      expect(pane.className).toContain("pb-4");
+      expect(pane.className).not.toContain("py-4");
+      expect(pane.className).not.toContain("md:py-6");
+    },
+  );
+
+  it("keeps top padding for panes that bring no padding of their own", () => {
+    renderWithType("stt");
+    const pane = screen.getByTestId("item-detail-left-pane");
+    expect(pane.className).toContain("py-4");
+    expect(pane.className).toContain("md:py-6");
+  });
+});
+
+describe("ItemDetailPane expected tool calls", () => {
+  const renderPane = (payload: Record<string, unknown>) =>
+    render(
+      <ItemDetailPane
+        item={{ id: 0, uuid: "item-1", task_id: "task-1", payload, created_at: "", deleted_at: null }}
+        taskType="llm"
+        evaluators={[{ evaluator_id: "ev-bin", evaluator_version_id: "v-bin-1" }]}
+        evaluatorNamesById={{ "ev-bin": "Binary Evaluator" }}
+        getJobEvaluator={() => evaluatorBinary}
+        runs={[makeRun()]}
+        versionLabels={{}}
+        jobStatus="completed"
+        humanAgreementForItem={null}
+        evaluatorVariablesByEvaluatorId={{}}
+      />,
+    );
+
+  it("shows the expected tool call's name and arguments", () => {
+    renderPane({
+      expected_tool_calls: [
+        {
+          tool: "book_appointment",
+          arguments: { city: { match_type: "exact", value: "Bengaluru" } },
+        },
+      ],
+    });
+    expect(screen.getByText("Expected tool calls")).toBeInTheDocument();
+    expect(screen.getByText("book_appointment")).toBeInTheDocument();
+    expect(screen.getByText("city")).toBeInTheDocument();
+    expect(screen.getByText("Bengaluru")).toBeInTheDocument();
+  });
+
+  it("shows no heading for an item without expected tool calls", () => {
+    renderPane({ description: "Desc here" });
+    expect(screen.queryByText("Expected tool calls")).not.toBeInTheDocument();
   });
 });

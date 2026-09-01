@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   useAccessToken,
   useOpenRouterModels,
@@ -12,6 +12,7 @@ import {
   type EvaluatorData,
   getEvaluatorErrorMessage,
   isEvaluatorNameConflict,
+  supportsEvaluatorVariables,
 } from "@/lib/evaluatorApi";
 import { useHideFloatingButton } from "@/components/AppLayout";
 import { type EvaluatorType } from "@/components/EvaluatorPills";
@@ -62,6 +63,7 @@ const EVALUATOR_TYPE_TO_DATA_TYPE: Record<EvaluatorType, "text" | "audio"> = {
   llm: "text",
   "llm-general": "text",
   conversation: "text",
+  "tool-call": "text",
 };
 
 const JUDGE_PROVIDER_SLUGS = [
@@ -138,11 +140,28 @@ export function CreateEvaluatorFlow({
   const [newEvaluatorOutputType, setNewEvaluatorOutputType] = useState<
     "binary" | "rating"
   >("binary");
-  const [newEvaluatorScale, setNewEvaluatorScale] = useState<
-    { value: number; name: string; description: string }[]
-  >(initialScale());
+  const [newEvaluatorScale, setNewEvaluatorScale] =
+    useState<{ value: number; name: string; description: string }[]>(
+      initialScale(),
+    );
   const [newEvaluatorBinaryScale, setNewEvaluatorBinaryScale] =
     useState<BinaryScaleRow[]>(defaultBinaryScale());
+
+  const useCaseOptions = useMemo(() => {
+    let options = useCaseGroups
+      ? EVALUATOR_USE_CASE_OPTIONS.filter((option) =>
+          useCaseGroups.includes(option.group),
+        )
+      : EVALUATOR_USE_CASE_OPTIONS;
+    if (useCaseTypes && useCaseTypes.length > 0) {
+      const allowed = new Set(useCaseTypes);
+      options = options.filter((option) => allowed.has(option.value));
+    }
+    return options;
+  }, [useCaseGroups, useCaseTypes]);
+
+  // The only use case on offer, when the caller left just one.
+  const onlyUseCase = useCaseOptions.length === 1 ? useCaseOptions[0] : null;
 
   // Reset all form state and (re)open the use-case picker whenever the flow is
   // toggled open; tear everything down when it closes.
@@ -160,14 +179,24 @@ export function CreateEvaluatorFlow({
       setNewEvaluatorOutputType("binary");
       setNewEvaluatorScale(initialScale());
       setNewEvaluatorBinaryScale(defaultBinaryScale());
-      setUseCasePickerOpen(true);
-      setSidebarOpen(false);
+      // With one use case to choose from there is nothing to ask: go straight
+      // to the form with that purpose already set.
+      if (onlyUseCase) {
+        setNewEvaluatorType(onlyUseCase.value);
+        setUseCasePickerOpen(false);
+        setSidebarOpen(true);
+        void prefillDefaultPrompt(onlyUseCase.value);
+      } else {
+        setUseCasePickerOpen(true);
+        setSidebarOpen(false);
+      }
     } else {
       setUseCasePickerOpen(false);
       setSidebarOpen(false);
       setLlmModalOpen(false);
     }
-  }, [open]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, onlyUseCase?.value]);
 
   // Once OpenRouter providers load, upgrade a stub `{ id, name: id }` judge
   // model (seeded from the default-prompt response) to the full LLMModel.
@@ -179,11 +208,12 @@ export function CreateEvaluatorFlow({
     }
   }, [llmProviders, newEvaluatorJudgeModel]);
 
+  // Lets a create that the name blocked put the cursor back on the box.
+  const nameInputRef = useRef<HTMLInputElement>(null);
+
   const isNameDuplicate = (name: string): boolean => {
     const trimmedName = name.trim().toLowerCase();
-    return existingEvaluators.some(
-      (e) => e.name.toLowerCase() === trimmedName,
-    );
+    return existingEvaluators.some((e) => e.name.toLowerCase() === trimmedName);
   };
 
   // Prefill the form with the canonical default prompt for the chosen use case.
@@ -198,8 +228,9 @@ export function CreateEvaluatorFlow({
       // Prefill is best-effort — leave the form blank on any failure.
       if (!response.ok) return;
 
+      // `name` is deliberately not read: the reader names their own
+      // evaluator, and a suggested name in the box reads as already filled in.
       const data: {
-        name: string | null;
         system_prompt: string;
         judge_model: string;
         output_type: "binary" | "rating";
@@ -213,7 +244,6 @@ export function CreateEvaluatorFlow({
         } | null;
       } = await response.json();
 
-      setEvaluatorName(data.name ?? "");
       setNewEvaluatorSystemPrompt(data.system_prompt ?? "");
       setNewEvaluatorOutputType(data.output_type);
 
@@ -247,8 +277,22 @@ export function CreateEvaluatorFlow({
 
   const createEvaluator = async () => {
     setValidationAttempted(true);
+    // Anything wrong with the name says so under the box and puts the cursor
+    // back there, which also scrolls it into view on a long form.
+    const focusName = () => nameInputRef.current?.focus();
     if (isReservedEvaluatorName(evaluatorName)) {
       setCreateNameError(reservedEvaluatorNameError(evaluatorName));
+      focusName();
+      return;
+    }
+    if (!evaluatorName.trim()) {
+      setCreateNameError("Name is required");
+      focusName();
+      return;
+    }
+    if (isNameDuplicate(evaluatorName)) {
+      // The form prints its own line for a name already in the library.
+      focusName();
       return;
     }
     const scaleValid =
@@ -257,7 +301,7 @@ export function CreateEvaluatorFlow({
         newEvaluatorScale.every((row) => row.name.trim().length > 0));
     const detectedVars = extractVariableNames(newEvaluatorSystemPrompt);
     const variableDescriptionsValid =
-      (newEvaluatorType !== "llm" && newEvaluatorType !== "llm-general") ||
+      !supportsEvaluatorVariables(newEvaluatorType) ||
       detectedVars.every(
         (name) =>
           (newEvaluatorVariableDescriptions[name] ?? "").trim().length > 0,
@@ -295,8 +339,7 @@ export function CreateEvaluatorFlow({
           version: {
             judge_model: newEvaluatorJudgeModel.id,
             system_prompt: newEvaluatorSystemPrompt.trim(),
-            ...((newEvaluatorType === "llm" ||
-              newEvaluatorType === "llm-general") &&
+            ...(supportsEvaluatorVariables(newEvaluatorType) &&
             detectedVars.length > 0
               ? {
                   variables: detectedVars.map((name) => {
@@ -369,22 +412,10 @@ export function CreateEvaluatorFlow({
     }
   };
 
-  const detectedPromptVariables = extractVariableNames(newEvaluatorSystemPrompt);
-  const variablesSupported =
-    newEvaluatorType === "llm" || newEvaluatorType === "llm-general";
-  const useCaseOptions = (() => {
-    let options = useCaseGroups
-      ? EVALUATOR_USE_CASE_OPTIONS.filter((option) =>
-          useCaseGroups.includes(option.group),
-        )
-      : EVALUATOR_USE_CASE_OPTIONS;
-    if (useCaseTypes && useCaseTypes.length > 0) {
-      const allowed = new Set(useCaseTypes);
-      options = options.filter((option) => allowed.has(option.value));
-    }
-    return options;
-  })();
-
+  const detectedPromptVariables = extractVariableNames(
+    newEvaluatorSystemPrompt,
+  );
+  const variablesSupported = supportsEvaluatorVariables(newEvaluatorType);
   if (!open) return null;
 
   return (
@@ -407,11 +438,8 @@ export function CreateEvaluatorFlow({
         createError={createError}
         isCreating={isCreating}
         isNameDuplicate={isNameDuplicate}
+        nameInputRef={nameInputRef}
         onClose={onClose}
-        onOpenUseCasePicker={() => {
-          setSidebarOpen(false);
-          setUseCasePickerOpen(true);
-        }}
         onOpenModelPicker={() => setLlmModalOpen(true)}
         onCreate={createEvaluator}
         setEvaluatorName={setEvaluatorName}

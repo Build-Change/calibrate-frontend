@@ -7,6 +7,9 @@ import {
 } from "../BenchmarkOutputsPanel";
 
 jest.mock("../../test-results/shared", () => ({
+  // The real notice, so the copy a user reads is what this test asserts.
+  TestCouldNotRunNotice: jest.requireActual("../../test-results/shared")
+    .TestCouldNotRunNotice,
   StatusIcon: ({ status }: { status: string }) => (
     <span data-testid="status-icon">{status}</span>
   ),
@@ -35,6 +38,9 @@ jest.mock("../../test-results/shared", () => ({
     <div data-testid="eval-criteria-panel" data-passed={String(props.passed)}>
       {props.testName}
     </div>
+  ),
+  ResizeHandle: ({ label }: { label: string }) => (
+    <div data-testid="resize-handle" aria-label={label} />
   ),
   isTypingTarget: jest.fn(() => false),
   scrollRowByPage: jest.fn(),
@@ -72,11 +78,11 @@ const modelA = makeModel({
   success: true,
   total_tests: 3,
   passed: 1,
-  failed: 2, // includes the errored one per API convention
+  failed: 2, // includes the one that produced no answer, per API convention
   test_results: [
     { name: "Alpha Passed", passed: true, reasoning: "good" },
     { name: "Alpha Failed", passed: false, reasoning: "bad" },
-    { name: "Alpha Errored", passed: false, error: "boom" },
+    { name: "Alpha Errored", passed: false, unanswered: true, reasoning: "boom" },
   ],
 });
 
@@ -119,6 +125,105 @@ describe("BenchmarkOutputsPanel", () => {
     expect(screen.getByText("Select a test to view details")).toBeInTheDocument();
   });
 
+  describe("a run someone stopped", () => {
+    it("names the tests it never got to instead of leaving them spinning", () => {
+      render(
+        <BenchmarkOutputsPanel
+          modelResults={[modelB]}
+          expandedModels={new Set(["model-b"])}
+          onToggleModel={jest.fn()}
+          selectedTest={null}
+          onSelectTest={jest.fn()}
+          runStopped
+        />,
+      );
+      const icons = screen.getAllByTestId("status-icon").map((n) => n.textContent);
+      // "Beta Running" has no verdict, so on a stopped run it never ran.
+      expect(icons).toContain("queued");
+      expect(icons).not.toContain("running");
+    });
+
+    it("says how far a model got instead of counting it as still working", () => {
+      render(
+        <BenchmarkOutputsPanel
+          modelResults={[modelB]}
+          expandedModels={new Set(["model-b"])}
+          onToggleModel={jest.fn()}
+          selectedTest={null}
+          onSelectTest={jest.fn()}
+          runStopped
+        />,
+      );
+      expect(screen.getByText("Stopped after 1 of 2")).toBeInTheDocument();
+      expect(screen.queryByText(/of 2 done/)).not.toBeInTheDocument();
+    });
+
+    it("names the tests of a model the run never reached", () => {
+      const untried = makeModel({
+        model: "model-c",
+        success: null,
+        total_tests: 2,
+        test_results: null,
+      });
+      render(
+        <BenchmarkOutputsPanel
+          modelResults={[untried]}
+          expandedModels={new Set(["model-c"])}
+          onToggleModel={jest.fn()}
+          selectedTest={null}
+          onSelectTest={jest.fn()}
+          testNames={["First test", "Second test"]}
+          runStopped
+        />,
+      );
+      expect(screen.getByText("First test")).toBeInTheDocument();
+      expect(screen.getByText("Second test")).toBeInTheDocument();
+      expect(
+        screen.getAllByTestId("status-icon").every((n) => n.textContent === "queued"),
+      ).toBe(true);
+    });
+
+    it("says a model was never tried when it has no results at all", () => {
+      const untried = makeModel({
+        model: "model-c",
+        success: null,
+        total_tests: null,
+        test_results: null,
+      });
+      render(
+        <BenchmarkOutputsPanel
+          modelResults={[untried]}
+          expandedModels={new Set(["model-c"])}
+          onToggleModel={jest.fn()}
+          selectedTest={null}
+          onSelectTest={jest.fn()}
+          runStopped
+        />,
+      );
+      expect(
+        screen.getByText("The run was stopped before this model was tried."),
+      ).toBeInTheDocument();
+    });
+
+    it("says a test was not run when it is opened", () => {
+      render(
+        <BenchmarkOutputsPanel
+          modelResults={[modelB]}
+          expandedModels={new Set(["model-b"])}
+          selectedTest={{ model: "model-b", testIndex: 1 }}
+          onToggleModel={jest.fn()}
+          onSelectTest={jest.fn()}
+          runStopped
+        />,
+      );
+      expect(
+        screen.getByText(
+          "This test was not run. The run was stopped before it got here.",
+        ),
+      ).toBeInTheDocument();
+    });
+  });
+
   it("renders model sections collapsed by default (no rows) and expands on toggle", async () => {
     const user = setupUser();
     const onToggleModel = jest.fn();
@@ -153,7 +258,7 @@ describe("BenchmarkOutputsPanel", () => {
     expect(screen.getByText("1 passed")).toBeInTheDocument();
     // there may be multiple "1 failed" (model-a) - assert at least one exists
     expect(screen.getAllByText("1 failed").length).toBeGreaterThan(0);
-    expect(screen.getByText("1 errored")).toBeInTheDocument();
+    expect(screen.getByText("1 not run")).toBeInTheDocument();
   });
 
   it("model B is processing (success===null): shows spinner, no pass/fail counts in header, and running placeholder icon for the running row when showRunningSpinner", () => {
@@ -177,6 +282,87 @@ describe("BenchmarkOutputsPanel", () => {
     expect(statuses).toContain("error");
   });
 
+  it("counts finished tests per running model in the header and drops the count once the model is done", () => {
+    const { rerender } = render(
+      <BenchmarkOutputsPanel
+        modelResults={twoModels}
+        expandedModels={new Set()}
+        onToggleModel={jest.fn()}
+        selectedTest={null}
+        onSelectTest={jest.fn()}
+      />,
+    );
+    // model-b: 1 of its 2 rows has a verdict, the other is still running.
+    expect(screen.getByText("1 of 2 done")).toBeInTheDocument();
+
+    // A model that has not returned any row yet still shows its total.
+    rerender(
+      <BenchmarkOutputsPanel
+        modelResults={[
+          makeModel({ model: "model-c", success: null, total_tests: 4, test_results: null }),
+        ]}
+        expandedModels={new Set()}
+        onToggleModel={jest.fn()}
+        selectedTest={null}
+        onSelectTest={jest.fn()}
+      />,
+    );
+    expect(screen.getByText("0 of 4 done")).toBeInTheDocument();
+
+    // Finished model: counts replace the progress line.
+    rerender(
+      <BenchmarkOutputsPanel
+        modelResults={[modelA]}
+        expandedModels={new Set()}
+        onToggleModel={jest.fn()}
+        selectedTest={null}
+        onSelectTest={jest.fn()}
+      />,
+    );
+    expect(screen.queryByText(/of 3 done/)).not.toBeInTheDocument();
+    expect(screen.getByText("1 passed")).toBeInTheDocument();
+  });
+
+  it("falls back to the placeholder test names for the total while a model is running", () => {
+    render(
+      <BenchmarkOutputsPanel
+        modelResults={[
+          makeModel({ model: "model-d", success: null, total_tests: null, test_results: null }),
+        ]}
+        expandedModels={new Set()}
+        onToggleModel={jest.fn()}
+        selectedTest={null}
+        onSelectTest={jest.fn()}
+        testNames={["One", "Two", "Three"]}
+      />,
+    );
+    expect(screen.getByText("0 of 3 done")).toBeInTheDocument();
+  });
+
+  it("counts against the number of rows shown when more results arrive than the reported total", () => {
+    render(
+      <BenchmarkOutputsPanel
+        modelResults={[
+          makeModel({
+            model: "model-e",
+            success: null,
+            total_tests: 2,
+            test_results: [
+              { name: "One", passed: true },
+              { name: "Two", passed: false },
+              { name: "Three", passed: null },
+            ],
+          }),
+        ]}
+        expandedModels={new Set()}
+        onToggleModel={jest.fn()}
+        selectedTest={null}
+        onSelectTest={jest.fn()}
+      />,
+    );
+    expect(screen.getByText("2 of 3 done")).toBeInTheDocument();
+  });
+
   describe("benchmarkTestStatus / StatusIcon mapping via rendering", () => {
     it("maps error > running(passed null) > passed/failed correctly", () => {
       render(
@@ -188,7 +374,7 @@ describe("BenchmarkOutputsPanel", () => {
           onSelectTest={jest.fn()}
         />,
       );
-      // Alpha Errored has both passed:false and error set -> should be "error", not "failed"
+      // Alpha Errored is passed:false AND unanswered -> "error", not "failed"
       const erroredRowButton = screen.getByText("Alpha Errored").closest("button")!;
       const icon = within(erroredRowButton).getByTestId("status-icon");
       expect(icon).toHaveTextContent("error");
@@ -248,7 +434,7 @@ describe("BenchmarkOutputsPanel", () => {
       );
       expect(screen.queryByText("Passed")).not.toBeInTheDocument();
       expect(screen.queryByText("Failed")).not.toBeInTheDocument();
-      expect(screen.queryByText("Errored")).not.toBeInTheDocument();
+      expect(screen.queryByText("Not run")).not.toBeInTheDocument();
     });
 
     it("shows pills when >=2 distinct statuses present, and clicking filters rows + toggles off on second click", async () => {
@@ -264,7 +450,7 @@ describe("BenchmarkOutputsPanel", () => {
       );
       const passedPill = screen.getByText("Passed");
       const failedPill = screen.getByText("Failed");
-      const erroredPill = screen.getByText("Errored");
+      const erroredPill = screen.getByText("Not run");
       expect(passedPill).toBeInTheDocument();
       expect(failedPill).toBeInTheDocument();
       expect(erroredPill).toBeInTheDocument();
@@ -292,13 +478,13 @@ describe("BenchmarkOutputsPanel", () => {
           onSelectTest={jest.fn()}
         />,
       );
-      await user.click(screen.getByText("Errored"));
+      await user.click(screen.getByText("Not run"));
       expect(screen.getByText("Alpha Errored")).toBeInTheDocument();
       expect(screen.queryByText("Alpha Passed")).not.toBeInTheDocument();
       expect(screen.queryByText("Alpha Failed")).not.toBeInTheDocument();
       // header: only errored count should show for model-a (passed/failed hidden)
       expect(screen.queryByText("1 passed")).not.toBeInTheDocument();
-      expect(screen.getByText("1 errored")).toBeInTheDocument();
+      expect(screen.getByText("1 not run")).toBeInTheDocument();
     });
   });
 
@@ -334,7 +520,7 @@ describe("BenchmarkOutputsPanel", () => {
           onSelectTest={jest.fn()}
         />,
       );
-      await user.click(screen.getByText("Errored"));
+      await user.click(screen.getByText("Not run"));
       expect(screen.queryByText("Alpha Passed")).not.toBeInTheDocument();
 
       // Rerender with modelResults that has no errored tests anymore, but still >=2 statuses (passed/failed)
@@ -577,7 +763,7 @@ describe("BenchmarkOutputsPanel", () => {
       expect(onToggleLabellingSelection).toHaveBeenCalledWith("model-a:0");
     });
 
-    it("title reflects isLabellingEligibleRaw: 'Select for labelling' vs skip message", () => {
+    it("gives a tool-call row no checkbox at all, since it could never be submitted", () => {
       mockIsLabellingEligibleRaw.mockReturnValue(false);
       render(
         <BenchmarkOutputsPanel
@@ -589,12 +775,7 @@ describe("BenchmarkOutputsPanel", () => {
           onToggleLabellingSelection={jest.fn()}
         />,
       );
-      const row = screen.getByText("Alpha Passed").closest("div")!.parentElement!;
-      const checkboxButton = within(row).getAllByRole("button")[0];
-      expect(checkboxButton).toHaveAttribute(
-        "title",
-        "Tool-call tests will be skipped when submitting for labelling",
-      );
+      expect(screen.queryAllByTestId("labelling-checkbox")).toHaveLength(0);
     });
 
     it("shows 'Select for labelling' title when eligible", () => {
@@ -943,7 +1124,7 @@ describe("BenchmarkOutputsPanel", () => {
   });
 
   describe("middle pane detail rendering", () => {
-    it("renders an error card when the selected test has .error", () => {
+    it("says the selected test could not be run and shows the real reason", () => {
       render(
         <BenchmarkOutputsPanel
           modelResults={twoModels}
@@ -953,7 +1134,10 @@ describe("BenchmarkOutputsPanel", () => {
           onSelectTest={jest.fn()}
         />,
       );
-      expect(screen.getByText("Something went wrong")).toBeInTheDocument();
+      expect(
+        screen.getByText("This test could not be run"),
+      ).toBeInTheDocument();
+      expect(screen.getByText("boom")).toBeInTheDocument();
     });
 
     it("renders 'Running test...' spinner when passed is null and showRunningSpinner is true", () => {

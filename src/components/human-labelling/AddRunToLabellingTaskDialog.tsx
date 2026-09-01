@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import Link from "next/link";
+import { Link } from "@/lib/nav";
 import { apiClient, unwrapList } from "@/lib/api";
 import { reportError } from "@/lib/reportError";
 import { useAccessToken } from "@/hooks/useAccessToken";
@@ -9,18 +9,28 @@ import type { TestCaseResult } from "@/components/TestRunnerDialog";
 import type { BenchmarkModelResult } from "@/components/eval-details";
 import {
   outputToolCallsToHistory,
+  type TestCaseEvaluation,
   type TestCaseHistory,
   type TestRunEvaluator,
   type ToolCallOutput,
 } from "@/components/test-results/shared";
 import { Select } from "@/components/ui/Select";
 
-// Each source kind maps to exactly one task type: llm tests/benchmarks → "llm",
-// STT runs → "stt", TTS runs → "tts", simulation runs → "conversation" (their
+// One expected tool call as declared on a tool-call test's evaluation config.
+export type ExpectedToolCall = NonNullable<
+  TestCaseEvaluation["tool_calls"]
+>[number];
+
+// Each source kind maps to exactly one task type: test runs and benchmarks →
+// "llm", or "llm-general" when their tests were written for a single agent
+// response agent (a tool-call test goes into whichever of the two its own
+// agent uses); STT runs → "stt", TTS runs → "tts", simulation runs →
+// "conversation" (their
 // transcript is a conversation). The type is derived from the source
 // (`targetTaskTypeForSource`), never chosen by the user.
 export const SUPPORTED_TARGET_TASK_TYPES = [
   "llm",
+  "llm-general",
   "stt",
   "tts",
   "conversation",
@@ -65,6 +75,18 @@ export type ConversationLabellingResult = {
   }>;
 };
 
+/**
+ * One trace, pre-mapped by the Traces tab. Deliberately not imported from the
+ * traces module so this dialog stays independent of it (as with the stt / tts
+ * / simulation rows): the caller maps its own rows into this shape.
+ */
+export type TraceLabellingItem = {
+  name: string;
+  /** Turns for a conversational agent, plain text for a general one. */
+  input: unknown[] | string;
+  output: { response?: string | null; tool_calls?: unknown[] | null };
+};
+
 export type AddRunToLabellingTaskSource =
   | {
       type: "test_run";
@@ -100,6 +122,16 @@ export type AddRunToLabellingTaskSource =
       runName?: string;
       results: ConversationLabellingResult[];
       evaluators?: SourceEvaluatorRef[];
+    }
+  | {
+      type: "traces";
+      agentUuid: string;
+      traces: TraceLabellingItem[];
+      evaluators?: SourceEvaluatorRef[];
+      /** A general agent answers one input at a time, so its traces are
+       * labelled as an input and the output it produced, not as a
+       * conversation. */
+      agentNature?: "conversation" | "general";
     };
 
 /** The single task type each source kind targets. */
@@ -113,9 +145,79 @@ export function targetTaskTypeForSource(
       return "tts";
     case "simulation_run":
       return "conversation";
+    case "traces":
+      return source.agentNature === "general" ? "llm-general" : "llm";
+    // A test run / benchmark says which kind of agent it ran through its own
+    // test cases, so nothing has to be passed in: a single agent response
+    // agent's tests target an Agent Response task, a conversation agent's
+    // target a Next Reply one.
+    case "test_run":
+      return source.results.some((r) => isGeneralTestCase(r as RawTestCaseLike))
+        ? "llm-general"
+        : "llm";
+    case "benchmark_run":
+      return source.modelResults.some((mr) =>
+        (mr.test_results ?? []).some((r) =>
+          isGeneralTestCase(r as RawTestCaseLike),
+        ),
+      )
+        ? "llm-general"
+        : "llm";
     default:
       return "llm";
   }
+}
+
+/** The only two things about a trace's output that decide how it is labelled.
+ * The traces list has them as a preview and a count, this dialog has them as
+ * the fetched output; both boil down to the same pair. */
+export type TraceOutputFacts = {
+  hasResponse: boolean;
+  hasToolCalls: boolean;
+};
+
+/** True when the output is a tool call and nothing else. Such a trace is built
+ * as a tool-call item (a person marks it correct or wrong) rather than a
+ * response item. A trace that also replied is a response item, and its call
+ * rides along in the conversation. */
+export function isToolCallOutput({
+  hasResponse,
+  hasToolCalls,
+}: TraceOutputFacts): boolean {
+  return !hasResponse && hasToolCalls;
+}
+
+/** Whether a trace can be labelled at all. It can if it either replied or
+ * called a tool; both become items in the same task. A trace that did neither
+ * has nothing to show an annotator.
+ *
+ * The traces list and this dialog both decide through here, so the count on
+ * the "Submit for labelling" button and what the dialog actually builds
+ * cannot drift apart. */
+export function isLabellableOutput({
+  hasResponse,
+  hasToolCalls,
+}: TraceOutputFacts): boolean {
+  return hasResponse || hasToolCalls;
+}
+
+/** The two facts, read off a trace this dialog has already fetched. */
+export function traceOutputFacts(t: TraceLabellingItem): TraceOutputFacts {
+  return {
+    hasResponse:
+      typeof t.output?.response === "string" &&
+      t.output.response.trim().length > 0,
+    hasToolCalls:
+      Array.isArray(t.output?.tool_calls) && t.output.tool_calls.length > 0,
+  };
+}
+
+export function isToolCallTrace(t: TraceLabellingItem): boolean {
+  return isToolCallOutput(traceOutputFacts(t));
+}
+
+export function isLabellableTrace(t: TraceLabellingItem): boolean {
+  return isLabellableOutput(traceOutputFacts(t));
 }
 
 /** Singular / plural noun for the items being submitted, per source kind. */
@@ -129,8 +231,10 @@ export function itemNounForSource(source: AddRunToLabellingTaskSource): {
       return { one: "result", many: "results" };
     case "simulation_run":
       return { one: "conversation", many: "conversations" };
+    case "traces":
+      return { one: "trace", many: "traces" };
     default:
-      return { one: "test", many: "tests" };
+      return { one: "test result", many: "test results" };
   }
 }
 
@@ -166,12 +270,32 @@ type BuiltItem = {
     description?: string;
     [key: string]: unknown;
   };
+  /** The verdicts the run's evaluators already gave this result, keyed by
+   * evaluator uuid. Sent alongside the item so the task holds the scores the
+   * moment the items land, with no second call to the models. Absent when the
+   * source has no verdicts (traces, a tool-call test, an unfinished run). */
+  evaluator_results?: Record<string, EvaluatorResultSeed>;
+};
+
+/** One evaluator's verdict carried over from the run. `value` is a bool for a
+ * binary evaluator and a number for a rating one; `version_number` pins the
+ * version that produced it, so the task shows that version rather than
+ * whichever is live now. */
+export type EvaluatorResultSeed = {
+  value: boolean | number;
+  reasoning?: string;
+  version_number?: number;
 };
 
 type TransformResult = {
   items: BuiltItem[];
   skippedCount: number;
   evaluatorUuids: Set<string>;
+  /** The subset of evaluatorUuids that is the tool call evaluator. The
+   * backend attaches it to a task on its own the moment the first tool-call
+   * item lands there, unlike every other evaluator, so an existing task is
+   * still offered even when it does not have this one yet. */
+  toolCallEvaluatorUuids: Set<string>;
 };
 
 // The backend wraps failures as `Request failed: <status> - <json>`. The
@@ -209,8 +333,14 @@ function parseApiError(err: unknown, fallback: string): string {
 type RawTestCaseLike = {
   test_case?: {
     name?: string;
-    evaluation?: { type?: string } | null;
+    evaluation?: {
+      type?: string;
+      tool_calls?: ExpectedToolCall[] | null;
+    } | null;
     history?: TestCaseHistory[] | null;
+    /** The lone input a test written for a single agent response agent
+     * carries instead of a conversation. */
+    input?: string | null;
     evaluators?: Array<{
       evaluator_uuid?: string | null;
       uuid?: string | null;
@@ -224,19 +354,158 @@ type RawTestCaseLike = {
   judge_results?: Array<{
     evaluator_uuid?: string | null;
     variable_values?: Record<string, string> | null;
+    /** The verdict itself: `match` for a binary evaluator, `score` for a
+     * rating one. Exactly one is set on a finished row; both are absent when
+     * the evaluator did not finish. */
+    match?: boolean | null;
+    score?: number | null;
+    reasoning?: string | null;
   }> | null;
 };
 
-/** Response (next-reply) tests can be added to LLM labelling tasks; tool-call tests cannot. */
+/** True for a test written for a single agent response agent — one input and
+ * one output, no conversation. An Agent Response test says so with
+ * `evaluation.type`; a Tool Call test written for the same agent only by
+ * carrying `input` (its type is always "tool_call"). Same rule as the test
+ * result view in `components/test-results/shared.tsx`. */
+function isGeneralTestCase(raw: RawTestCaseLike): boolean {
+  return (
+    raw.test_case?.evaluation?.type === "general" ||
+    typeof raw.test_case?.input === "string"
+  );
+}
+
+/** The lone input a single agent response test was given. The run echoes it as
+ * `test_case.input`; when it does not, the run widened it into a one-turn
+ * history, so read it back from that user turn. */
+function generalInputOf(raw: RawTestCaseLike): string {
+  return (
+    raw.test_case?.input ??
+    (raw.test_case?.history ?? raw.chat_history ?? []).find(
+      (h) => h.role === "user",
+    )?.content ??
+    ""
+  );
+}
+
+/** True for a tool-call test — built as a tool-call item, not a response item. */
+export function isToolCallTest(raw: RawTestCaseLike): boolean {
+  return raw.test_case?.evaluation?.type === "tool_call";
+}
+
+/** Tests that can be added to LLM labelling tasks: a conversation agent's
+ * next-reply test (`response`) and a single agent response agent's test
+ * (`general`) both become a response item scored by the evaluators; a
+ * tool-call test becomes a tool-call item a person marks correct or wrong. */
 export function isLabellingEligibleRaw(raw: RawTestCaseLike): boolean {
-  return raw.test_case?.evaluation?.type === "response";
+  const type = raw.test_case?.evaluation?.type;
+  return type === "response" || type === "general" || type === "tool_call";
+}
+
+// Build a tool-call item — a normal item inside an `llm` or `llm-general`
+// task, carrying the expected match spec and the tool calls the agent actually
+// made. A person marks it correct or wrong; AI judges skip it.
+// `actual_tool_calls` is what marks the item as a tool-call one.
+function buildToolCallItem(
+  raw: RawTestCaseLike,
+  nameOverride?: string,
+  /** Version number per evaluator, from the run's own evaluators block. */
+  versionByEvaluator?: Record<string, number>,
+): BuiltItem {
+  const name =
+    nameOverride ??
+    raw.test_case?.name ??
+    raw.test_name ??
+    raw.name ??
+    "Untitled test";
+  const expected_tool_calls = raw.test_case?.evaluation?.tool_calls ?? [];
+  const actual_tool_calls = raw.output?.tool_calls ?? [];
+  // When the agent replied with text instead of calling a tool (a failed
+  // tool-call test), keep the reply so the annotator sees what the agent
+  // actually did rather than an empty tool-call panel.
+  const response = raw.output?.response ?? "";
+
+  // The run gives a tool-call row the tool call correctness evaluator's
+  // verdict: pass or fail, with the difference between the calls expected and
+  // the calls made as its reasoning. Carry it over so the item lands scored,
+  // the same as a response item.
+  const evaluator_results = buildEvaluatorResults(
+    raw.judge_results,
+    versionByEvaluator,
+  );
+  const withResults = (payload: BuiltItem["payload"]): BuiltItem =>
+    Object.keys(evaluator_results).length > 0
+      ? { payload, evaluator_results }
+      : { payload };
+
+  // A single agent response agent has no conversation, so its tool-call test
+  // is labelled as the one input it was given and the output it produced —
+  // the same shape its response tests use in an Agent Response task.
+  if (isGeneralTestCase(raw)) {
+    return withResults({
+      name,
+      input: generalInputOf(raw),
+      output: response,
+      actual_tool_calls,
+      expected_tool_calls,
+    });
+  }
+
+  return withResults({
+    name,
+    chat_history: raw.test_case?.history ?? raw.chat_history ?? [],
+    expected_tool_calls,
+    actual_tool_calls,
+    agent_response: response,
+  });
+}
+
+/** The verdict on one judge_results row, or null when the evaluator did not
+ * finish and so has nothing to carry over. */
+function seedFromJudgeResult(jr: {
+  match?: boolean | null;
+  score?: number | null;
+  reasoning?: string | null;
+}): Omit<EvaluatorResultSeed, "version_number"> | null {
+  const value =
+    typeof jr.match === "boolean"
+      ? jr.match
+      : typeof jr.score === "number"
+        ? jr.score
+        : null;
+  if (value === null) return null;
+  return jr.reasoning ? { value, reasoning: jr.reasoning } : { value };
+}
+
+/** Every verdict on a result, keyed by evaluator uuid, ready to send. */
+function buildEvaluatorResults(
+  judgeResults: RawTestCaseLike["judge_results"],
+  versionByEvaluator?: Record<string, number>,
+): Record<string, EvaluatorResultSeed> {
+  const out: Record<string, EvaluatorResultSeed> = {};
+  for (const jr of judgeResults ?? []) {
+    const uuid = jr?.evaluator_uuid ?? null;
+    if (!uuid) continue;
+    const seed = seedFromJudgeResult(jr);
+    if (!seed) continue;
+    const version = versionByEvaluator?.[uuid];
+    out[uuid] =
+      typeof version === "number" ? { ...seed, version_number: version } : seed;
+  }
+  return out;
 }
 
 function buildOneItem(
   raw: RawTestCaseLike,
   nameOverride?: string,
+  /** Version number per evaluator, from the run's own evaluators block, so
+   * each carried-over verdict names the version that produced it. */
+  versionByEvaluator?: Record<string, number>,
 ): { item: BuiltItem; evaluatorUuids: string[] } | null {
-  if (!isLabellingEligibleRaw(raw)) return null;
+  // This builds a RESPONSE item. A tool-call test is eligible for labelling
+  // too, but goes through `buildToolCallItem` instead — pushing one through
+  // here would make an item with an empty answer.
+  if (!isLabellingEligibleRaw(raw) || isToolCallTest(raw)) return null;
 
   const name =
     nameOverride ??
@@ -256,6 +525,12 @@ function buildOneItem(
   ];
 
   const evaluator_variables: Record<string, Record<string, string>> = {};
+  // Carry each verdict across, so the task holds the score without the
+  // evaluators being run a second time on the same text.
+  const evaluator_results = buildEvaluatorResults(
+    raw.judge_results,
+    versionByEvaluator,
+  );
   const evaluatorUuids: string[] = [];
   // judge_results is the result-level echo populated for every response
   // test; test_case.evaluators is a config-level echo that may be absent.
@@ -282,17 +557,24 @@ function buildOneItem(
     }
   }
 
-  return {
-    item: {
-      payload: {
+  // A single agent response test is labelled as the one input it was given
+  // and the output it produced, which is what an Agent Response
+  // ("llm-general") task holds. A conversation agent's test carries the
+  // conversation so far plus the reply being judged.
+  const payload = isGeneralTestCase(raw)
+    ? {
         name,
-        chat_history,
-        agent_response,
+        input: generalInputOf(raw),
+        output: agent_response,
         evaluator_variables,
-      },
-    },
-    evaluatorUuids,
-  };
+      }
+    : { name, chat_history, agent_response, evaluator_variables };
+
+  const item: BuiltItem =
+    Object.keys(evaluator_results).length > 0
+      ? { payload, evaluator_results }
+      : { payload };
+  return { item, evaluatorUuids };
 }
 
 export function buildItemsFromSource(
@@ -300,6 +582,7 @@ export function buildItemsFromSource(
 ): TransformResult {
   const items: BuiltItem[] = [];
   const evaluatorUuids = new Set<string>();
+  const toolCallEvaluatorUuids = new Set<string>();
   let skippedCount = 0;
 
   switch (source.type) {
@@ -309,39 +592,59 @@ export function buildItemsFromSource(
         source.type === "test_run"
           ? source.runUuid.slice(0, 8)
           : source.benchmarkUuid.slice(0, 8);
+      // Response and tool-call tests both become items in the task: a
+      // response test → a response item scored by the evaluators, a tool-call
+      // test → a tool-call item a person marks correct or wrong.
+      // The run names the version each evaluator ran at once, at the top
+      // level, not on every verdict, so build the lookup once here.
+      const versionByEvaluator: Record<string, number> = {};
+      for (const ev of source.evaluators ?? []) {
+        if (ev?.uuid && typeof ev.version_number === "number") {
+          versionByEvaluator[ev.uuid] = ev.version_number;
+        }
+      }
+      const handleRaw = (raw: RawTestCaseLike, fullName: string) => {
+        if (isToolCallTest(raw)) {
+          items.push(buildToolCallItem(raw, fullName, versionByEvaluator));
+          // A finished tool-call test's result names the evaluator that
+          // judged it (Tool call correctness) in its own judge_results, the
+          // same as a response test does. Recorded separately from the
+          // other evaluators: unlike them, the backend attaches this one to
+          // a task by itself, so it should not stop an otherwise-matching
+          // task from being offered.
+          for (const jr of raw.judge_results ?? []) {
+            if (jr?.evaluator_uuid) {
+              evaluatorUuids.add(jr.evaluator_uuid);
+              toolCallEvaluatorUuids.add(jr.evaluator_uuid);
+            }
+          }
+          return;
+        }
+        const built = buildOneItem(raw, fullName, versionByEvaluator);
+        if (!built) {
+          skippedCount += 1;
+          return;
+        }
+        items.push(built.item);
+        for (const id of built.evaluatorUuids) evaluatorUuids.add(id);
+      };
       if (source.type === "test_run") {
         for (const r of source.results) {
           const raw = r as RawTestCaseLike;
           const baseName =
             raw.test_case?.name ?? raw.test_name ?? raw.name ?? "Untitled test";
-          const built = buildOneItem(raw, `${baseName} — ${runSuffix}`);
-          if (!built) {
-            skippedCount += 1;
-            continue;
-          }
-          items.push(built.item);
-          for (const id of built.evaluatorUuids) evaluatorUuids.add(id);
+          handleRaw(raw, `${baseName} — ${runSuffix}`);
         }
       } else {
         for (const mr of source.modelResults) {
-          const testResults = mr.test_results ?? [];
-          for (const r of testResults) {
+          for (const r of mr.test_results ?? []) {
             const raw = r as RawTestCaseLike;
             const baseName =
               raw.test_case?.name ??
               raw.test_name ??
               raw.name ??
               "Untitled test";
-            const built = buildOneItem(
-              raw,
-              `${baseName} — ${runSuffix} — ${mr.model}`,
-            );
-            if (!built) {
-              skippedCount += 1;
-              continue;
-            }
-            items.push(built.item);
-            for (const id of built.evaluatorUuids) evaluatorUuids.add(id);
+            handleRaw(raw, `${baseName} — ${runSuffix} — ${mr.model}`);
           }
         }
       }
@@ -350,13 +653,19 @@ export function buildItemsFromSource(
       // therefore the task filter and new-task evaluator_ids — reflects only
       // the tests being submitted. Fall back to the run-level evaluators[]
       // only when those echoes are entirely absent (sparse run payloads), so
-      // we never produce an item set with zero evaluators.
+      // we never produce an item set with zero evaluators. Tool-call items
+      // carry no evaluators, but response items in the same task do.
       if (evaluatorUuids.size === 0) {
         for (const ev of source.evaluators ?? []) {
           if (ev?.uuid) evaluatorUuids.add(ev.uuid);
         }
       }
-      return { items, skippedCount, evaluatorUuids };
+      return {
+        items,
+        skippedCount,
+        evaluatorUuids,
+        toolCallEvaluatorUuids,
+      };
     }
     case "stt_run": {
       // STT results carry no per-row judge variable echoes, so the evaluator
@@ -373,7 +682,12 @@ export function buildItemsFromSource(
       for (const ev of source.evaluators ?? []) {
         if (ev?.uuid) evaluatorUuids.add(ev.uuid);
       }
-      return { items, skippedCount, evaluatorUuids };
+      return {
+        items,
+        skippedCount,
+        evaluatorUuids,
+        toolCallEvaluatorUuids,
+      };
     }
     case "tts_run": {
       // TTS results carry no per-row judge variable echoes either, so the
@@ -391,7 +705,12 @@ export function buildItemsFromSource(
       for (const ev of source.evaluators ?? []) {
         if (ev?.uuid) evaluatorUuids.add(ev.uuid);
       }
-      return { items, skippedCount, evaluatorUuids };
+      return {
+        items,
+        skippedCount,
+        evaluatorUuids,
+        toolCallEvaluatorUuids,
+      };
     }
     case "simulation_run": {
       for (const r of source.results) {
@@ -405,10 +724,120 @@ export function buildItemsFromSource(
       for (const ev of source.evaluators ?? []) {
         if (ev?.uuid) evaluatorUuids.add(ev.uuid);
       }
-      return { items, skippedCount, evaluatorUuids };
+      return {
+        items,
+        skippedCount,
+        evaluatorUuids,
+        toolCallEvaluatorUuids,
+      };
+    }
+    case "traces": {
+      // A general agent's trace is one input and the output it produced, which
+      // is what an Agent Response task holds. Nothing is judged yet, so there is
+      // no reasoning or score to carry over.
+      if (source.agentNature === "general") {
+        for (const t of source.traces) {
+          const input = typeof t.input === "string" ? t.input : "";
+          if (!input.trim() || !isLabellableTrace(t)) {
+            skippedCount += 1;
+            continue;
+          }
+          // A trace that only called a tool becomes a tool-call item here too,
+          // holding the call beside the input that produced it. There is no
+          // expected call to compare against, so a person judges it on its own.
+          if (isToolCallTrace(t)) {
+            items.push(
+              buildToolCallItem({
+                test_case: {
+                  name: t.name,
+                  input,
+                  evaluation: { type: "tool_call", tool_calls: [] },
+                },
+                output: t.output as { tool_calls?: ToolCallOutput[] },
+              }),
+            );
+            continue;
+          }
+          items.push({
+            payload: {
+              name: t.name,
+              input,
+              output: t.output?.response ?? "",
+              evaluator_variables: {},
+            },
+          });
+        }
+        for (const ev of source.evaluators ?? []) {
+          if (ev?.uuid) evaluatorUuids.add(ev.uuid);
+        }
+        return {
+          items,
+          skippedCount,
+          evaluatorUuids,
+          toolCallEvaluatorUuids,
+        };
+      }
+      // Conversational traces all go to an `llm` task: a trace that replied
+      // becomes a response item, a trace that only called a tool becomes a
+      // tool-call item. A trace has no expected calls, so that side stays
+      // empty and a person judges the call on its own.
+      for (const t of source.traces) {
+        if (!isLabellableTrace(t)) {
+          skippedCount += 1;
+          continue;
+        }
+        if (isToolCallTrace(t)) {
+          items.push(
+            buildToolCallItem({
+              test_case: {
+                name: t.name,
+                history: t.input as TestCaseHistory[],
+                evaluation: { type: "tool_call", tool_calls: [] },
+              },
+              output: t.output as { tool_calls?: ToolCallOutput[] },
+            }),
+          );
+          continue;
+        }
+        const built = buildOneItem({
+          test_case: {
+            name: t.name,
+            history: t.input as TestCaseHistory[],
+            // Required: buildOneItem drops anything whose evaluation type is
+            // not "response", so without this every trace is silently skipped.
+            evaluation: { type: "response" },
+          },
+          output: t.output as {
+            response?: string;
+            tool_calls?: ToolCallOutput[];
+          },
+        });
+        if (!built) {
+          skippedCount += 1;
+          continue;
+        }
+        items.push(built.item);
+      }
+      // A trace has no run and therefore no judge results, so its items carry
+      // no evaluator variables. The evaluators come wholesale from the source
+      // (the caller asks the user to pick them).
+      for (const ev of source.evaluators ?? []) {
+        if (ev?.uuid) evaluatorUuids.add(ev.uuid);
+      }
+      return {
+        items,
+        skippedCount,
+        evaluatorUuids,
+        toolCallEvaluatorUuids,
+      };
     }
     default:
-      return { items: [], skippedCount: 0, evaluatorUuids: new Set() };
+      return {
+        items: [],
+        skippedCount: 0,
+        evaluatorUuids: new Set(),
+        toolCallEvaluatorUuids: new Set(),
+      };
   }
 }
 
@@ -477,10 +906,7 @@ export function AddRunToLabellingTaskDialog({
       setTasksLoading(true);
       setTasksError(null);
       try {
-        const data = await apiClient<unknown>(
-          "/annotation-tasks",
-          accessToken,
-        );
+        const data = await apiClient<unknown>("/annotation-tasks", accessToken);
         if (cancelled || !mountedRef.current) return;
         setTasks(unwrapList<LabellingTask>(data));
       } catch (err) {
@@ -500,11 +926,9 @@ export function AddRunToLabellingTaskDialog({
     };
   }, [isOpen, accessToken]);
 
-  const transform = useMemo(
-    () => buildItemsFromSource(source),
-    [source],
-  );
-  const { items, skippedCount, evaluatorUuids } = transform;
+  const transform = useMemo(() => buildItemsFromSource(source), [source]);
+  const { items, skippedCount, evaluatorUuids, toolCallEvaluatorUuids } =
+    transform;
 
   // First relevance gate: the task must be of the type this source targets.
   const typeMatchedTasks = useMemo(
@@ -522,11 +946,15 @@ export function AddRunToLabellingTaskDialog({
       typeMatchedTasks.filter((t) => {
         const taskEvals = new Set((t.evaluators ?? []).map((e) => e.uuid));
         for (const id of evaluatorUuids) {
+          // The tool call evaluator does not have to be on the task yet —
+          // the backend attaches it itself the moment the first tool-call
+          // item lands, so its absence should not rule the task out.
+          if (toolCallEvaluatorUuids.has(id)) continue;
           if (!taskEvals.has(id)) return false;
         }
         return true;
       }),
-    [typeMatchedTasks, evaluatorUuids],
+    [typeMatchedTasks, evaluatorUuids, toolCallEvaluatorUuids],
   );
 
   useEffect(() => {
@@ -597,30 +1025,6 @@ export function AddRunToLabellingTaskDialog({
         }
         taskUuid = selectedTask.uuid;
         taskName = selectedTask.name;
-        const existing = new Set(
-          (selectedTask.evaluators ?? []).map((e) => e.uuid),
-        );
-        const toAttach = Array.from(evaluatorUuids).filter(
-          (uuid) => !existing.has(uuid),
-        );
-        for (const evaluator_id of toAttach) {
-          try {
-            await apiClient(
-              `/annotation-tasks/${taskUuid}/evaluators`,
-              accessToken,
-              { method: "POST", body: { evaluator_id } },
-            );
-          } catch (err) {
-            reportError(
-              "AddRunToLabellingTaskDialog: failed to attach evaluator to task",
-              err,
-            );
-            if (!mountedRef.current) return;
-            setSubmitError(parseApiError(err, "Failed to attach evaluator"));
-            setSubmitting(false);
-            return;
-          }
-        }
       }
 
       // `payload.name` is unique within a task, so re-adding the same run's
@@ -714,7 +1118,7 @@ export function AddRunToLabellingTaskDialog({
             setNewName(e.target.value);
             if (nameInvalid) setNameInvalid(false);
           }}
-          placeholder="e.g. Copilot review — May batch"
+          placeholder="e.g. Maternal health helpline, May calls"
           disabled={submitting}
           className={`w-full h-10 px-3 rounded-md text-sm border bg-background text-foreground focus:outline-none focus:ring-2 focus:ring-accent disabled:opacity-50 disabled:cursor-not-allowed ${
             nameInvalid ? "border-red-500" : "border-border"
@@ -743,8 +1147,11 @@ export function AddRunToLabellingTaskDialog({
       <div className="w-full max-w-md rounded-xl bg-background border border-border p-6 shadow-xl max-h-[90vh] overflow-y-auto">
         <div className="flex items-start justify-between gap-3 mb-4">
           <h2 className="text-base md:text-lg font-semibold text-foreground">
-            Submit {items.length} {items.length === 1 ? noun.one : noun.many} for
-            labelling
+            {success
+              ? "Submitted for labelling"
+              : `Submit ${items.length} ${
+                  items.length === 1 ? noun.one : noun.many
+                } for labelling`}
           </h2>
           <button
             onClick={onClose}
@@ -773,15 +1180,16 @@ export function AddRunToLabellingTaskDialog({
             <p className="text-sm text-foreground">
               Added {success.itemsCreated}{" "}
               {success.itemsCreated === 1 ? noun.one : noun.many} to{" "}
-              <span className="font-medium">{success.taskName}</span>.
+              <span className="px-1.5 py-0.5 rounded bg-foreground/10 text-foreground font-medium">
+                {success.taskName}
+              </span>
               {success.itemsSkipped > 0
-                ? ` ${success.itemsSkipped} ${
+                ? `. ${success.itemsSkipped} ${
                     success.itemsSkipped === 1 ? noun.one : noun.many
                   } already in the task ${
                     success.itemsSkipped === 1 ? "was" : "were"
-                  } skipped.`
-                : ""}{" "}
-              View the task to start labelling.
+                  } skipped`
+                : ""}
             </p>
             <div className="flex items-center justify-end gap-2 md:gap-3">
               <button
@@ -816,7 +1224,10 @@ export function AddRunToLabellingTaskDialog({
                     d="M13 16h-1v-4h-1m1-4h.01M12 2a10 10 0 100 20 10 10 0 000-20z"
                   />
                 </svg>
-                <span>Tool call tests are not added to labelling tasks</span>
+                <span>
+                  {skippedCount} {skippedCount === 1 ? "item" : "items"} could
+                  not be added for labelling.
+                </span>
               </div>
             )}
             {showExistingTaskPicker && (

@@ -89,6 +89,8 @@ jest.mock("../eval-details", () => {
 
 jest.mock("../ui", () => ({
   __esModule: true,
+  // The real tab bar, so this dialog's tab names are the shared ones.
+  ResultTabs: jest.requireActual("../ui/ResultTabs").ResultTabs,
   StatusBadge: (props: any) => (
     <span data-testid="status-badge">{props.status}</span>
   ),
@@ -97,6 +99,12 @@ jest.mock("../ui", () => ({
       {props.tooltip ?? "Rerun"}
     </button>
   ),
+  StopRunButton: (props: any) => (
+    <button onClick={() => props.onStop()}>Stop</button>
+  ),
+  RunStateMark: ({ state }: any) => <span data-testid="run-mark">{state}</span>,
+  // The real rename box, so renaming a run is exercised end to end here.
+  RenameDialog: jest.requireActual("../ui/RenameDialog").RenameDialog,
 }));
 
 jest.mock("../../lib/api", () => ({
@@ -143,9 +151,20 @@ jest.mock("../../lib/exportTestResults", () => ({
 }));
 
 const useAccessTokenMock = jest.fn(() => "test-token");
+// The workspace limit on how many tests one run may cover. High by default so
+// the existing runs are never blocked; lowered in the limit test below.
 jest.mock("../../hooks", () => ({
   __esModule: true,
   useAccessToken: () => useAccessTokenMock(),
+}));
+
+// The run size limit, read through `overEvalLimit`, which imports this module
+// directly rather than through the hooks barrel.
+const getMaxRowsPerEvalMock = jest.fn(async () => 100);
+jest.mock("../../hooks/useMaxRowsPerEval", () => ({
+  __esModule: true,
+  useMaxRowsPerEval: () => 100,
+  getMaxRowsPerEval: (...args: unknown[]) => getMaxRowsPerEvalMock(...args),
 }));
 
 jest.mock("../../lib/defaultEvaluators", () => ({
@@ -212,6 +231,55 @@ describe("BenchmarkResultsDialog", () => {
     );
     expect(container).toBeEmptyDOMElement();
     expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it("does not start a comparison bigger than the workspace limit", async () => {
+    // 2 tests across 3 models is 6 test runs, over a limit of 5.
+    getMaxRowsPerEvalMock.mockResolvedValueOnce(5);
+    const onBenchmarkCreated = jest.fn();
+    const onGoBack = jest.fn();
+    (global.fetch as jest.Mock).mockImplementation((url: string) =>
+      Promise.reject(new Error(`Unexpected fetch ${url}`)),
+    );
+
+    render(
+      <BenchmarkResultsDialog
+        {...defaultProps}
+        isOpen
+        models={["gpt-4", "gpt-5", "claude"]}
+        onBenchmarkCreated={onBenchmarkCreated}
+        onGoBack={onGoBack}
+      />,
+    );
+
+    // Back to the model picker, with the limit toast explaining why.
+    await waitFor(() => expect(onGoBack).toHaveBeenCalled());
+    expect(toast.error).toHaveBeenCalled();
+    expect(onBenchmarkCreated).not.toHaveBeenCalled();
+    expect(
+      (global.fetch as jest.Mock).mock.calls.filter(([url]) =>
+        String(url).endsWith("/agent-tests/agent/agent-1/benchmark"),
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("closes when there is no picker to go back to and the run is over the limit", async () => {
+    getMaxRowsPerEvalMock.mockResolvedValueOnce(1);
+    const onClose = jest.fn();
+    (global.fetch as jest.Mock).mockImplementation((url: string) =>
+      Promise.reject(new Error(`Unexpected fetch ${url}`)),
+    );
+
+    render(
+      <BenchmarkResultsDialog
+        {...defaultProps}
+        isOpen
+        onClose={onClose}
+        models={["gpt-4"]}
+      />,
+    );
+
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
   });
 
   it("starts a new benchmark run, polls, and lands on the leaderboard tab when done", async () => {
@@ -313,6 +381,118 @@ describe("BenchmarkResultsDialog", () => {
     ).toBe(false);
   });
 
+  it("does not keep the previous run's name when the window opens another run", async () => {
+    let holdSecond: (value: any) => void = () => {};
+    (global.fetch as jest.Mock).mockImplementation((url: string) => {
+      if (url.endsWith("/agent-tests/benchmark/task-first")) {
+        return Promise.resolve(
+          jsonResponse({
+            task_id: "task-first",
+            status: "completed",
+            name: "Regression before v2",
+            model_results: [],
+          }),
+        );
+      }
+      if (url.endsWith("/agent-tests/benchmark/task-second")) {
+        return new Promise((resolve) => {
+          holdSecond = resolve;
+        });
+      }
+      return Promise.reject(new Error(`Unexpected fetch ${url}`));
+    });
+
+    const { rerender } = render(
+      <BenchmarkResultsDialog
+        {...defaultProps}
+        isOpen
+        models={[]}
+        taskId="task-first"
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.getByText("Regression before v2")).toBeInTheDocument(),
+    );
+
+    // The same window is pointed at another run, whose reply has not arrived.
+    rerender(
+      <BenchmarkResultsDialog
+        {...defaultProps}
+        isOpen
+        models={[]}
+        taskId="task-second"
+      />,
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByText("Regression before v2"),
+      ).not.toBeInTheDocument(),
+    );
+
+    await act(async () => {
+      holdSecond(
+        jsonResponse({
+          task_id: "task-second",
+          status: "completed",
+          name: "Benchmark 2",
+          model_results: [],
+        }),
+      );
+    });
+    expect(await screen.findByText("Model comparison 2")).toBeInTheDocument();
+  });
+
+  it("renames a model comparison and tells the parent the new name", async () => {
+    (global.fetch as jest.Mock).mockImplementation(
+      (url: string, init?: any) => {
+        if (url.endsWith("/agent-tests/run/task-existing/name")) {
+          return Promise.resolve(
+            jsonResponse({
+              task_id: "task-existing",
+              name: JSON.parse(init.body).name,
+            }),
+          );
+        }
+        if (url.endsWith("/agent-tests/benchmark/task-existing")) {
+          return Promise.resolve(
+            jsonResponse({
+              task_id: "task-existing",
+              status: "completed",
+              name: "Benchmark 3",
+              model_results: [],
+            }),
+          );
+        }
+        return Promise.reject(new Error(`Unexpected fetch ${url}`));
+      },
+    );
+    const onRenamed = jest.fn();
+    const user = setupUser();
+
+    render(
+      <BenchmarkResultsDialog
+        {...defaultProps}
+        isOpen
+        models={[]}
+        taskId="task-existing"
+        onRenamed={onRenamed}
+      />,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByText("Model comparison 3")).toBeInTheDocument(),
+    );
+    await user.click(screen.getByRole("button", { name: "Rename" }));
+    await user.clear(screen.getByLabelText("Name"));
+    await user.type(
+      screen.getByLabelText("Name"),
+      "Nightly models{Enter}",
+    );
+
+    expect(await screen.findByText("Nightly models")).toBeInTheDocument();
+    expect(onRenamed).toHaveBeenCalledWith("Nightly models");
+  });
+
   it("does not fetch and clears initial loading when models is empty and no taskId", async () => {
     render(
       <BenchmarkResultsDialog {...defaultProps} isOpen models={[]} />,
@@ -410,7 +590,7 @@ describe("BenchmarkResultsDialog", () => {
     // The run is now done, which auto-switches to the leaderboard tab; flip
     // back to outputs to read the evaluators prop passed to the panel.
     await waitFor(() => expect(screen.getByTestId("leaderboard")).toBeInTheDocument());
-    await setupUser().click(screen.getByRole("button", { name: "Outputs" }));
+    await setupUser().click(screen.getByRole("button", { name: "Results" }));
 
     await waitFor(() =>
       expect(screen.getByTestId("outputs-panel-evaluators").textContent).toBe(
@@ -523,6 +703,136 @@ describe("BenchmarkResultsDialog", () => {
     expect((global.fetch as jest.Mock).mock.calls.length).toBe(
       callsBeforeClose,
     );
+  });
+
+  describe("stopping a model comparison", () => {
+    it("stops the run, then shows it as stopped", async () => {
+      let stopped = false;
+      (global.fetch as jest.Mock).mockImplementation(
+        (url: string, init?: any) => {
+          if (url.endsWith("/agent-tests/run/task-stop/abort")) {
+            expect(init?.method).toBe("POST");
+            stopped = true;
+            return Promise.resolve(
+              jsonResponse({
+                task_id: "task-stop",
+                status: "done",
+                aborted: true,
+                model_results: [],
+              }),
+            );
+          }
+          if (url.endsWith("/agent-tests/benchmark/task-stop")) {
+            return Promise.resolve(
+              jsonResponse({
+                task_id: "task-stop",
+                status: stopped ? "done" : "in_progress",
+                aborted: stopped || undefined,
+                model_results: [],
+              }),
+            );
+          }
+          return Promise.reject(new Error(`Unexpected fetch ${url}`));
+        },
+      );
+
+      const user = setupUser();
+      render(
+        <BenchmarkResultsDialog
+          {...defaultProps}
+          isOpen
+          models={[]}
+          taskId="task-stop"
+        />,
+      );
+
+      await user.click(await screen.findByRole("button", { name: "Stop" }));
+
+      await waitFor(() =>
+        expect(
+          (global.fetch as jest.Mock).mock.calls.some(([url]) =>
+            String(url).endsWith("/agent-tests/run/task-stop/abort"),
+          ),
+        ).toBe(true),
+      );
+
+      expect(await screen.findByTestId("run-mark")).toHaveTextContent(
+        "stopped",
+      );
+      expect(
+        screen.queryByRole("button", { name: "Stop" }),
+      ).not.toBeInTheDocument();
+    });
+
+    it("says it cannot stop the run when the backend address is missing", async () => {
+      (global.fetch as jest.Mock).mockImplementation((url: string) => {
+        if (url.endsWith("/agent-tests/benchmark/task-stop")) {
+          return Promise.resolve(
+            jsonResponse({
+              task_id: "task-stop",
+              status: "in_progress",
+              model_results: [],
+            }),
+          );
+        }
+        return Promise.reject(new Error(`Unexpected fetch ${url}`));
+      });
+
+      const user = setupUser();
+      render(
+        <BenchmarkResultsDialog
+          {...defaultProps}
+          isOpen
+          models={[]}
+          taskId="task-stop"
+        />,
+      );
+
+      const stopButton = await screen.findByRole("button", { name: "Stop" });
+      delete (process.env as any).NEXT_PUBLIC_BACKEND_URL;
+      await user.click(stopButton);
+
+      expect(toast.error).toHaveBeenCalledWith(
+        "Cannot stop the run: the backend URL is not configured.",
+      );
+      expect(
+        (global.fetch as jest.Mock).mock.calls.some(([url]) =>
+          String(url).includes("/abort"),
+        ),
+      ).toBe(false);
+    });
+
+    it("has no Stop once the run has finished", async () => {
+      (global.fetch as jest.Mock).mockImplementation((url: string) => {
+        if (url.endsWith("/agent-tests/benchmark/task-done")) {
+          return Promise.resolve(
+            jsonResponse({
+              task_id: "task-done",
+              status: "done",
+              model_results: [],
+            }),
+          );
+        }
+        return Promise.reject(new Error(`Unexpected fetch ${url}`));
+      });
+
+      render(
+        <BenchmarkResultsDialog
+          {...defaultProps}
+          isOpen
+          models={[]}
+          taskId="task-done"
+        />,
+      );
+
+      await waitFor(() => expect(global.fetch).toHaveBeenCalled());
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("button", { name: "Stop" }),
+        ).not.toBeInTheDocument(),
+      );
+      expect(screen.getByTestId("run-mark")).toHaveTextContent("finished");
+    });
   });
 
   it("does not re-POST a new benchmark when the access token refreshes mid-run", async () => {
@@ -681,7 +991,7 @@ describe("BenchmarkResultsDialog", () => {
       // Done runs auto-switch to the leaderboard tab; flip back to outputs
       // to read the modelResults passed to the panel.
       await waitFor(() => expect(screen.getByTestId("leaderboard")).toBeInTheDocument());
-      await setupUser().click(screen.getByRole("button", { name: "Outputs" }));
+      await setupUser().click(screen.getByRole("button", { name: "Results" }));
 
       await waitFor(() =>
         expect(
@@ -877,7 +1187,7 @@ describe("BenchmarkResultsDialog", () => {
         expect(screen.getByTestId("leaderboard")).toBeInTheDocument(),
       );
 
-      await user.click(screen.getByRole("button", { name: "Outputs" }));
+      await user.click(screen.getByRole("button", { name: "Results" }));
       expect(screen.getByTestId("outputs-panel")).toBeInTheDocument();
 
       await user.click(screen.getByRole("button", { name: "Leaderboard" }));
@@ -915,7 +1225,7 @@ describe("BenchmarkResultsDialog", () => {
     it("shows the nav pager only on the outputs tab once nav + selectedTest are set", async () => {
       await renderDoneRun();
       const user = setupUser();
-      await user.click(screen.getByRole("button", { name: "Outputs" }));
+      await user.click(screen.getByRole("button", { name: "Results" }));
 
       expect(screen.queryByTestId("result-pager")).not.toBeInTheDocument();
       await user.click(screen.getByText("setnav"));
@@ -965,26 +1275,22 @@ describe("BenchmarkResultsDialog", () => {
       );
     });
 
-    it("submit-for-labelling: shows a toast when selected tests are not eligible", async () => {
-      await renderDoneRun();
-      const user = setupUser();
-      await user.click(screen.getByRole("button", { name: "Outputs" }));
-      await user.click(screen.getByText("togglelabel0"));
-
+    it("hides the button and the row checkboxes when nothing in the benchmark can be labelled", async () => {
       isLabellingEligibleRawMock.mockReturnValue(false);
-      await user.click(
-        screen.getByRole("button", { name: "Submit for labelling" }),
-      );
-      expect(toast.error).toHaveBeenCalledWith(
-        "Tool-call tests can't be submitted for labelling",
-      );
-      expect(screen.queryByTestId("add-to-task-dialog")).not.toBeInTheDocument();
+      await renderDoneRun();
+      expect(
+        screen.queryByRole("button", { name: "Submit for labelling" }),
+      ).not.toBeInTheDocument();
+      await setupUser().click(screen.getByRole("button", { name: "Results" }));
+      expect(
+        screen.getByTestId("outputs-panel-labelling-selection"),
+      ).toHaveTextContent("undefined");
     });
 
     it("submit-for-labelling: opens the AddRunToLabellingTaskDialog when eligible tests are selected", async () => {
       await renderDoneRun();
       const user = setupUser();
-      await user.click(screen.getByRole("button", { name: "Outputs" }));
+      await user.click(screen.getByRole("button", { name: "Results" }));
       await user.click(screen.getByText("togglelabel0"));
 
       await user.click(
@@ -999,7 +1305,7 @@ describe("BenchmarkResultsDialog", () => {
     it("bulk-toggle labelling selection also drives eligibility", async () => {
       await renderDoneRun();
       const user = setupUser();
-      await user.click(screen.getByRole("button", { name: "Outputs" }));
+      await user.click(screen.getByRole("button", { name: "Results" }));
       await user.click(screen.getByText("bulktogglelabel0"));
 
       await user.click(
@@ -1195,7 +1501,7 @@ describe("BenchmarkResultsDialog", () => {
     // fake-timer flakiness.
     await waitFor(() => expect(screen.getByTestId("leaderboard")).toBeInTheDocument());
     await act(async () => {
-      await setupUser().click(screen.getByRole("button", { name: "Outputs" }));
+      await setupUser().click(screen.getByRole("button", { name: "Results" }));
     });
     expect(screen.getByTestId("outputs-panel")).toBeInTheDocument();
   });

@@ -42,4 +42,29 @@ jest.mock("next/navigation", () => ({
 // Reset navigation spies between tests so call counts don't leak.
 afterEach(() => {
   Object.values(mockRouter).forEach((fn) => fn.mockClear());
+  // Components that keep view state in the address bar (open dialogs, item
+  // filters) write it with history.replaceState. jsdom keeps one address bar
+  // for the whole file, so without this the next test starts on the previous
+  // test's URL.
+  window.history.replaceState(null, "", "/");
 });
+
+// jsdom has no layout, so it ships no scrollIntoView. Components that scroll a
+// conversation to the newest turn call it on a real element; stub it here
+// rather than making the product code guard for a browser feature that always
+// exists outside tests.
+if (!Element.prototype.scrollIntoView) {
+  Element.prototype.scrollIntoView = jest.fn();
+}
+
+// jsdom has no layout, so it ships no ResizeObserver. Components that measure
+// themselves (the evaluator version card's prompt clamp) construct one on
+// mount; stub it here rather than guarding product code for a browser feature
+// that always exists outside tests.
+if (!global.ResizeObserver) {
+  global.ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  } as unknown as typeof ResizeObserver;
+}
